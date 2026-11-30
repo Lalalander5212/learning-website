@@ -1,0 +1,429 @@
+---
+title: "Lec 12. Transformer and LLM"
+description: "MIT 6.5940 Fall 2026 Lecture 12. self-attention, multi-head, FFN, normalization, positional encoding(RoPE)을 유도하고, decoder-only LLM의 파라미터 수, KV cache 크기(MHA/GQA/MQA), token당 연산량, Chinchilla scaling law를 숫자로 계산하기"
+track: efficientml
+module: genai
+est: 40min
+prereq: [efficientml/02-basics-of-deep-learning, arch-foundations/22-roofline-for-dl]
+sidebar:
+  order: 12
+---
+import Quiz from '../../../components/Quiz.astro';
+import YouTube from '../../../components/YouTube.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<YouTube id="vQ6YFJ2FlM4" title="EfficientML.ai Lecture 12 - Transformer and LLM (MIT 6.5940 Fall 2026)" />
+
+<Aside type="note" title="이 레슨 쓰는 법">
+영상을 보고 아래 노트로 정리한 뒤 문제를 푼다. 노트는 강의를 옮겨 적은 것이 아니라 강의가 다루는 주제를 이 사이트의 다른 레슨과 이어서 다시 유도한 것이다. 슬라이드는 [코스 페이지](https://hanlab.mit.edu/courses/2026-fall-65940)에 있다. 이 레슨부터 Chapter II(Generative AI 최적화)다.
+</Aside>
+
+## 왜 필요한가
+
+Lec 13부터 LLM quantization, 효율적인 attention, serving, 긴 context를 다룬다. 이 기법들은 전부 **Transformer의 어느 부분이 메모리와 연산을 얼마나 쓰는지**를 알아야 이해된다. 파라미터가 어디에 몰려 있는지(attention vs FFN), KV cache가 왜 GB 단위로 커지는지, GQA가 무엇을 줄이는지, 같은 연산 예산에서 모델과 데이터를 어떻게 나눌지(scaling law)를 이 레슨에서 숫자로 정리한다. CNN 위주였던 Chapter I과 달리 여기서부터는 이 계산이 모든 최적화의 출발점이다.
+
+## 직관: 회의실에서 메모 돌리기
+
+```text
+ token 하나 = 회의 참석자 한 명
+   Query (Q): 내가 지금 궁금한 것           "누가 주어지?"
+   Key   (K): 내가 다른 사람에게 보여주는 이름표  "나는 명사, 3번째 자리"
+   Value (V): 내가 실제로 건네줄 정보
+
+ attention: 내 Q와 모두의 K를 비교해(내적) 관련도를 정하고,
+            관련도(softmax)만큼 각자의 V를 섞어서 가져간다.
+ causal:    LLM은 아직 말하지 않은 미래 참석자의 메모는 못 본다.
+
+ decoder-only block (LLaMA류, pre-norm)
+   x ──► RMSNorm ──► Multi-head attention ──► (+) ──► RMSNorm ──► FFN(SwiGLU) ──► (+) ──► 다음 block
+   └───────────── residual ────────────────────┘   └──────── residual ─────────────────┘
+```
+
+attention은 token **사이**의 정보를 섞고, FFN은 token **하나하나**를 독립적으로 변환한다. 이 두 블록을 수십 번 쌓은 것이 LLM이다.
+
+## 정식 설명
+
+### 용어
+
+**Token (토큰)**: 텍스트를 모델이 다루는 단위로 자른 조각. 보통 BPE 같은 subword 단위다.
+*A unit of text (usually a subword) produced by a tokenizer.*
+
+**Embedding (임베딩)**: token id를 $d$차원 벡터로 바꾸는 표. 크기 $V \times d$ ($V$: vocabulary 크기).
+
+**Self-attention (셀프 어텐션)**: sequence 안의 모든 token 쌍에 대해 Query와 Key의 유사도로 가중치를 구하고, 그 가중치로 Value를 합하는 연산.
+*An operation where each token aggregates the values of all tokens, weighted by query–key similarity.*
+
+**Causal mask (인과 마스크)**: token $t$가 $t$보다 뒤의 token을 보지 못하게 attention score를 $-\infty$로 막는 것.
+
+**Multi-head attention (MHA)**: $d$차원을 $h$개 head로 나눠 head마다 따로 attention을 하고 이어 붙이는 것. head마다 다른 관계를 볼 수 있다.
+
+**Feed-forward network (FFN)**: token마다 독립으로 적용하는 2~3층 MLP. LLM 파라미터의 약 3분의 2가 여기 있다.
+
+**KV cache**: 생성(decode) 중 이전 token들의 Key, Value를 저장해 두고 재사용하는 버퍼.
+*Stored keys and values of past tokens, reused at each decoding step to avoid recomputation.*
+
+**Grouped-query attention (GQA)**: query head는 $h$개 그대로 두고 key/value head를 $g$개($g < h$)로 줄여 여러 query head가 K, V를 공유하는 구조. $g = 1$이면 **multi-query attention (MQA)**.
+
+**Scaling law (스케일링 법칙)**: 모델 크기, 데이터 양, 연산량과 loss의 관계를 거듭제곱 법칙으로 근사한 경험식.
+
+### 1. Scaled dot-product attention
+
+입력 $X \in \mathbb{R}^{T \times d}$ ($T$개 token). 가중치 $W_Q, W_K, W_V \in \mathbb{R}^{d \times d_k}$로
+
+$$
+Q = X W_Q,\quad K = X W_K,\quad V = X W_V,\qquad
+\text{Attn}(Q, K, V) = \text{softmax}\!\left(\frac{Q K^\top}{\sqrt{d_k}} + M\right) V
+$$
+
+$M$은 causal mask: $j > i$이면 $M_{ij} = -\infty$, 아니면 0. softmax는 행마다 적용하므로 token $i$의 출력은 $V$의 행들의 볼록 결합(가중치 합 1)이다. softmax는 [ml-basics 04](/learning-website/ml-basics/04-cross-entropy-softmax/)에서 본 그것이다.
+
+**왜 $\sqrt{d_k}$로 나누나.** $q, k$의 원소가 평균 0, 분산 1로 독립이면
+
+$$
+\text{Var}(q \cdot k) = \sum_{i=1}^{d_k} \text{Var}(q_i k_i) = d_k
+$$
+
+$d_k = 128$이면 score의 표준편차가 약 11이라 softmax가 거의 one-hot이 되고(가장 큰 score만 1), gradient가 0에 가까워진다. $\sqrt{d_k}$로 나누면 분산이 1로 돌아온다.
+
+### 2. Multi-head attention
+
+head $i$마다 $d_h = d / h$ 차원의 $Q_i, K_i, V_i$로 attention을 하고 이어 붙인 뒤 $W_O \in \mathbb{R}^{d \times d}$를 곱한다:
+
+$$
+\text{MHA}(X) = \big[\text{head}_1; \dots; \text{head}_h\big] W_O
+$$
+
+파라미터는 $W_Q, W_K, W_V, W_O$ 네 개의 $d \times d$ 행렬이라 layer당 $4d^2$이다(head 수와 무관).
+
+### 3. FFN과 SwiGLU
+
+원래 Transformer의 FFN은 $\text{FFN}(x) = W_2\, \text{ReLU}(W_1 x)$, hidden 크기 $4d$로 파라미터 $8d^2$다. LLaMA류는 gate를 하나 더 둔 **SwiGLU**를 쓴다:
+
+$$
+\text{FFN}(x) = W_{\text{down}} \big( \text{SiLU}(W_{\text{gate}} x) \odot W_{\text{up}} x \big)
+$$
+
+행렬이 3개라 파라미터 $3 d f$. 파라미터를 $8d^2$ 근처로 맞추려고 $f \approx \tfrac{8}{3} d$를 쓴다(LLaMA-7B: $d = 4096$, $f = 11008$).
+
+### 4. Normalization과 residual
+
+각 sub-block은 $x + \text{Sub}(\text{Norm}(x))$ (**pre-norm**). residual 경로가 그대로 이어지므로 깊어도 gradient가 잘 흐른다. LLaMA는 LayerNorm에서 평균 빼기를 생략한 **RMSNorm**을 쓴다:
+
+$$
+\text{RMSNorm}(x) = \frac{x}{\sqrt{\tfrac{1}{d}\sum_i x_i^2 + \epsilon}} \odot \gamma
+$$
+
+파라미터는 $\gamma$ 하나($d$개)뿐이다.
+
+### 5. Positional encoding
+
+attention은 token 순서를 모른다(행 순서를 바꾸면 출력도 같은 순서로 바뀔 뿐이다). 위치 정보를 넣는 방법:
+
+- **Absolute (절대 위치)**: 위치마다 벡터를 더한다. sinusoidal(고정) 또는 학습. 학습한 길이보다 긴 입력에 약하다.
+- **Relative (상대 위치)**: attention score에 상대 거리 $i - j$에 따른 항을 넣는다. 예: ALiBi는 score에 $-m \cdot (i - j)$를 더한다.
+- **RoPE (Rotary Positional Embedding)**: $q, k$의 차원을 2개씩 짝지어, 위치 $m$에서 각도 $m \theta_j$만큼 회전한다. 2차원 회전 $R(\alpha)$는 $R(\alpha)^\top R(\beta) = R(\beta - \alpha)$이므로
+
+$$
+\big(R(m\theta) q\big)^\top \big(R(n\theta) k\big) = q^\top R\big((n - m)\theta\big) k
+$$
+
+내적이 **상대 위치 $n - m$에만** 의존한다. 값을 더하는 대신 회전하므로 벡터 크기도 안 바뀐다. $\theta_j = \text{base}^{-2j/d_h}$로 차원마다 주파수가 다르다. context를 늘릴 때 이 base나 위치를 조정하는 기법(position interpolation, NTK scaling)이 나온다.
+
+### 6. Encoder, decoder, encoder-decoder
+
+| 구조 | attention | 예 | 용도 |
+|---|---|---|---|
+| Encoder-only | 양방향(mask 없음) | BERT | 분류, 임베딩 |
+| Encoder-decoder | encoder 양방향 + decoder causal + cross-attention | T5, 원래 Transformer | 번역, 요약 |
+| Decoder-only | causal | GPT, LLaMA | 생성 (현재 LLM의 표준) |
+
+decoder-only는 학습 때 모든 위치의 다음 token 예측을 한 번에 계산할 수 있고(causal mask 덕분), 생성 때 KV cache로 이전 계산을 재사용할 수 있어서 대규모로 키우기 좋다.
+
+### 7. KV cache와 MHA / GQA / MQA
+
+생성은 token을 하나씩 만든다. step $t$에서 새 token의 $q_t$는 과거 모든 $k_{1..t}, v_{1..t}$가 필요하다. 매번 다시 계산하지 않고 저장해 두는 것이 KV cache다. token당 크기는
+
+$$
+\text{KV bytes/token} = 2 \times L \times g \times d_h \times b
+$$
+
+($2$: K와 V, $L$: layer 수, $g$: KV head 수, $d_h$: head 차원, $b$: 원소당 byte). MHA는 $g = h$, GQA는 $g < h$, MQA는 $g = 1$이다. GQA는 query head $h/g$개가 KV head 하나를 공유한다. KV cache와 decode 때 읽는 양이 $h/g$배 준다. 정확도 손실은 MQA보다 훨씬 작아서 LLaMA-2-70B, LLaMA-3 등이 GQA를 쓴다.
+
+### 8. 연산량과 scaling law
+
+파라미터 $N$개인 모델의 token당 forward 연산은 약 $2N$ FLOPs(가중치마다 MAC 하나 = 2 FLOPs)에 attention 항 $4 L T d$ ($QK^\top$와 $PV$, $T$: context 길이)를 더한 것이다. 학습은 backward가 forward의 약 2배라
+
+$$
+C \approx 6 N D
+$$
+
+($D$: 학습 token 수). **Chinchilla** (Hoffmann et al., 2022)는 고정된 $C$에서 loss를 최소화하려면 $N$과 $D$를 같은 비율로 늘려야 하고, 대략 $D \approx 20 N$이 compute-optimal이라는 것을 실험으로 보였다. 그 전의 GPT-3(175B, 300B token)는 이 기준으로 데이터가 부족했다. 반대로 LLaMA는 **추론 비용**을 고려해 작은 모델을 compute-optimal보다 훨씬 많은 token(7B에 1T token)으로 학습했다. 추론을 많이 하면 학습을 더 해서라도 작은 모델을 쓰는 것이 싸다.
+
+## Worked example
+
+### 예제 1. Attention 손 계산
+
+3개 token, $d_k = 2$. 마지막 token의 출력만 구한다(causal이라 1~3번 token 모두 볼 수 있다).
+
+$$
+q_3 = [2, 0],\quad k_1 = [1, 0],\ k_2 = [0, 1],\ k_3 = [1, 1],\quad v_1 = [1, 0],\ v_2 = [0, 2],\ v_3 = [3, 1]
+$$
+
+1. score $q_3 \cdot k_j / \sqrt{2}$: $2/1.414 = 1.414$, $0$, $2/1.414 = 1.414$
+2. $e^{\text{score}}$: $4.113$, $1$, $4.113$ (합 $9.227$)
+3. softmax: $0.4458$, $0.1084$, $0.4458$
+4. 출력 $= 0.4458 [1, 0] + 0.1084 [0, 2] + 0.4458 [3, 1] = [1.783, 0.663]$
+
+$q_3$와 방향이 비슷한 $k_1, k_3$가 같은 가중치를 받았고, 직교하는 $k_2$는 작은 가중치를 받았다.
+
+### 예제 2. LLaMA-7B 파라미터 수
+
+$d = 4096$, $L = 32$, $f = 11008$, $V = 32000$, embedding과 출력 lm_head는 따로.
+
+| 항목 | 식 | 값 |
+|---|---|---|
+| attention | $4 d^2$ | 67,108,864 |
+| FFN (SwiGLU) | $3 d f$ | 135,266,304 |
+| RMSNorm 2개 | $2d$ | 8,192 |
+| layer 하나 | | 202,383,360 |
+| 32 layers | | 6,476,267,520 |
+| embedding + lm_head | $2 V d$ | 262,144,000 |
+| 마지막 norm | $d$ | 4,096 |
+| **합** | | **6,738,415,616** |
+
+6.74B. FFN이 layer의 67%다. FP16이면 weight만 12.6 GiB다.
+
+### 예제 3. KV cache
+
+FP16, context 4096.
+
+| 모델 | $L$ | KV heads | B/token | 4096 token |
+|---|---|---|---|---|
+| 7B MHA | 32 | 32 | $2 \cdot 32 \cdot 32 \cdot 128 \cdot 2 = 524{,}288$ | 2.00 GiB |
+| 70B MHA (가정) | 80 | 64 | 2,621,440 | 10.00 GiB |
+| 70B GQA | 80 | 8 | 327,680 | 1.25 GiB |
+| 70B MQA (가정) | 80 | 1 | 40,960 | 0.16 GiB |
+
+7B 모델 KV cache가 context 4096 한 개에 2 GiB, batch 8이면 16 GiB로 weight보다 크다. GQA(8 KV heads)는 70B의 KV cache를 8배 줄인다.
+
+### 예제 4. Token당 연산과 Chinchilla
+
+7B 모델의 token당 linear 연산 $2N = 13.5$ GFLOPs. attention 항 $4 L T d$는 $T = 4096$에서 2.1 GFLOPs, $T = 32768$에서 17.2 GFLOPs로 linear를 넘는다. 짧은 context에서는 FFN과 projection이, 긴 context에서는 attention이 연산을 지배한다.
+
+Chinchilla 기준 7B의 compute-optimal 데이터는 $20 \times 7\text{B} = 140\text{B}$ token, 학습 연산은 $6 \cdot 7 \times 10^9 \cdot 1.4 \times 10^{11} = 5.88 \times 10^{21}$ FLOPs다.
+
+## 코드
+
+```python
+import numpy as np
+rng = np.random.default_rng(0)
+
+def softmax(z):
+    z = z - z.max(axis=-1, keepdims=True)
+    e = np.exp(z)
+    return e / e.sum(axis=-1, keepdims=True)
+
+# 1) Causal multi-head self-attention (단일 sequence, batch 없음)
+def mha(x, Wq, Wk, Wv, Wo, n_heads):
+    T, d = x.shape; dh = d // n_heads
+    q = (x @ Wq).reshape(T, n_heads, dh).transpose(1, 0, 2)   # (h, T, dh)
+    k = (x @ Wk).reshape(T, n_heads, dh).transpose(1, 0, 2)
+    v = (x @ Wv).reshape(T, n_heads, dh).transpose(1, 0, 2)
+    s = q @ k.transpose(0, 2, 1) / np.sqrt(dh)                  # (h, T, T)
+    s = s + np.triu(np.full((T, T), -np.inf), k=1)              # 미래 token 가리기
+    p = softmax(s)
+    return (p @ v).transpose(1, 0, 2).reshape(T, d) @ Wo, p
+
+d, h, T = 16, 4, 6
+W = [rng.normal(0, d ** -0.5, (d, d)) for _ in range(4)]
+x = rng.normal(size=(T, d))
+y_full, p = mha(x, *W, h)
+print("attention rows sum to 1:", np.allclose(p.sum(-1), 1))
+print("upper triangle is 0 (causal):", np.allclose(np.triu(p[0], 1), 0))
+
+# 2) KV cache: token을 하나씩 넣으며 K, V를 쌓아 두면 전체를 다시 계산한 결과와 같다
+Wq, Wk, Wv, Wo = W; dh = d // h
+K_cache, V_cache, outs = [], [], []
+for t in range(T):
+    xt = x[t:t+1]
+    K_cache.append((xt @ Wk).reshape(h, 1, dh)); V_cache.append((xt @ Wv).reshape(h, 1, dh))
+    K, V = np.concatenate(K_cache, 1), np.concatenate(V_cache, 1)   # (h, t+1, dh)
+    q = (xt @ Wq).reshape(h, 1, dh)
+    a = softmax(q @ K.transpose(0, 2, 1) / np.sqrt(dh)) @ V          # 과거 전부 + 자기 자신
+    outs.append(a.transpose(1, 0, 2).reshape(1, d) @ Wo)
+print("incremental decode with KV cache == full causal attention:", np.allclose(np.vstack(outs), y_full))
+
+# 3) RoPE: q, k를 위치만큼 회전시키면 내적이 상대 위치 (m - n)에만 의존한다
+def rope(v, pos, base=10000.0):
+    half = v.shape[-1] // 2
+    theta = base ** (-np.arange(half) / half)
+    c, s = np.cos(pos * theta), np.sin(pos * theta)
+    v1, v2 = v[:half], v[half:]
+    return np.concatenate([v1 * c - v2 * s, v1 * s + v2 * c])
+q0, k0 = rng.normal(size=8), rng.normal(size=8)
+print("\nRoPE q.k for (m, n) = (5, 2), (13, 10), (103, 100):",
+      [round(float(rope(q0, m) @ rope(k0, n)), 6) for m, n in [(5, 2), (13, 10), (103, 100)]])
+
+# 4) LLaMA-7B 파라미터 수 (d=4096, 32 layers, SwiGLU FFN 11008, vocab 32000, embedding과 lm_head 분리)
+d, L, f, V = 4096, 32, 11008, 32000
+attn = 4 * d * d                # Wq, Wk, Wv, Wo
+ffn = 3 * d * f                 # gate, up, down
+norm = 2 * d                    # RMSNorm 2개
+per_layer = attn + ffn + norm
+total = L * per_layer + 2 * V * d + d
+print(f"\nper layer: attn {attn:,} + ffn {ffn:,} + norm {norm:,} = {per_layer:,}")
+print(f"total = {total:,} ({total / 1e9:.2f} B)  ->  FP16 weights {total * 2 / 2**30:.1f} GiB")
+
+# 5) KV cache 크기: 2 (K, V) x layers x kv_heads x head_dim x bytes
+def kv_bytes(L, kv_heads, head_dim, bytes_=2):
+    return 2 * L * kv_heads * head_dim * bytes_
+for name, L_, kvh, hd in [("7B MHA (32 kv heads)", 32, 32, 128),
+                          ("70B MHA (64 kv heads)", 80, 64, 128),
+                          ("70B GQA (8 kv heads)", 80, 8, 128),
+                          ("70B MQA (1 kv head)", 80, 1, 128)]:
+    b = kv_bytes(L_, kvh, hd)
+    print(f"{name:24s}: {b:>9,} B/token, 4096 tokens = {b * 4096 / 2**30:.2f} GiB")
+
+# 6) 연산량: token당 forward FLOPs ~ 2N (matmul 하나의 MAC = 2 FLOPs) + attention 2 * 2 * L * T * d
+for Tctx in (512, 4096, 32768):
+    lin = 2 * total
+    att = 2 * 2 * L * Tctx * d   # QK^T 와 PV, 각각 T * d MAC per layer
+    print(f"context {Tctx:>6}: linear {lin / 1e9:.1f} GFLOPs/token, attention {att / 1e9:.1f} GFLOPs/token")
+
+# 7) Chinchilla: C ~ 6 N D, compute-optimal D ~ 20 N
+N = 7e9; D = 20 * N
+print(f"\nChinchilla-optimal tokens for 7B: {D:.2e}, training FLOPs 6ND = {6 * N * D:.2e}")
+```
+
+```text
+attention rows sum to 1: True
+upper triangle is 0 (causal): True
+incremental decode with KV cache == full causal attention: True
+
+RoPE q.k for (m, n) = (5, 2), (13, 10), (103, 100): [3.163554, 3.163554, 3.163554]
+
+per layer: attn 67,108,864 + ffn 135,266,304 + norm 8,192 = 202,383,360
+total = 6,738,415,616 (6.74 B)  ->  FP16 weights 12.6 GiB
+7B MHA (32 kv heads)    :   524,288 B/token, 4096 tokens = 2.00 GiB
+70B MHA (64 kv heads)   : 2,621,440 B/token, 4096 tokens = 10.00 GiB
+70B GQA (8 kv heads)    :   327,680 B/token, 4096 tokens = 1.25 GiB
+70B MQA (1 kv head)     :    40,960 B/token, 4096 tokens = 0.16 GiB
+context    512: linear 13.5 GFLOPs/token, attention 0.3 GFLOPs/token
+context   4096: linear 13.5 GFLOPs/token, attention 2.1 GFLOPs/token
+context  32768: linear 13.5 GFLOPs/token, attention 17.2 GFLOPs/token
+
+Chinchilla-optimal tokens for 7B: 1.40e+11, training FLOPs 6ND = 5.88e+21
+```
+
+볼 포인트:
+- KV cache로 한 token씩 계산한 결과가 전체를 causal attention으로 한 번에 계산한 결과와 같다. 학습(한 번에 계산)과 생성(하나씩 계산)이 같은 함수라는 뜻이다.
+- RoPE를 적용한 내적은 위치 쌍 (5, 2), (13, 10), (103, 100)에서 모두 같다. 차이가 3으로 같기 때문이다.
+- 이 코드는 RoPE를 차원 앞쪽 절반과 뒤쪽 절반을 짝짓는 방식(LLaMA의 HuggingFace 구현 방식)으로 썼다. 인접한 두 차원을 짝짓는 구현도 있는데, 성질은 같다.
+
+## 흔한 오해
+
+<Aside type="caution" title="LLM 연산은 attention이 대부분이다?">
+attention 항은 context 길이에 비례하므로 짧은 context에서는 작다. 7B 모델에서 context 4096일 때 attention은 token당 2.1 GFLOPs, linear(projection + FFN)는 13.5 GFLOPs다. 파라미터도 FFN이 약 3분의 2를 차지한다. 그래서 weight quantization(Lec 13)이 효과가 크다. 긴 context(수만 token)에서는 attention이 지배한다.
+</Aside>
+
+<Aside type="caution" title="GQA/MQA는 attention 연산을 줄이려는 것이다?">
+query head는 그대로라 score 계산량은 거의 같다. 줄어드는 것은 KV cache 크기와 decode 때 메모리에서 읽는 양이다. decode는 memory-bound라서 읽는 양이 줄면 바로 빨라지고, 같은 메모리에 batch를 더 넣을 수 있다.
+</Aside>
+
+<Aside type="caution" title="같은 연산 예산이면 모델을 최대한 크게 만드는 게 낫다?">
+Chinchilla는 고정된 학습 연산에서 모델 크기와 데이터를 같이 늘려야(D가 약 20N) loss가 가장 낮다는 것을 보였다. 데이터가 부족한 큰 모델은 같은 연산의 작은 모델보다 못할 수 있다. 실제로는 추론 비용 때문에 compute-optimal보다 작은 모델을 더 오래 학습하는 경우가 많다.
+</Aside>
+
+<Aside type="caution" title="sqrt(d_k)로 나누는 것은 숫자를 작게 해서 overflow를 막기 위해서다?">
+핵심은 softmax의 포화다. 내적의 분산이 d_k에 비례해 커지면 softmax가 거의 one-hot이 되어 gradient가 사라진다. sqrt(d_k)로 나눠 분산을 1 근처로 유지하는 것이 목적이다. overflow는 softmax에서 최댓값을 빼는 것으로 따로 막는다.
+</Aside>
+
+## Efficient ML 연결
+
+- **Lec 13 (LLM quantization)**: 예제 2처럼 weight가 FFN과 projection에 몰려 있고, decode는 token마다 weight 전체를 읽는다. weight를 INT4로 줄이면(AWQ, GPTQ) 읽는 양이 4분의 1이 된다. activation에 outlier가 있어서 W8A8은 SmoothQuant 같은 기법이 필요하다. 05, 06번 레슨의 quantization이 여기서 다시 나온다.
+- **Decode는 memory-bound**: token 하나 만들 때 연산은 $2N$이고 읽는 byte도 약 $2N$(FP16)이라 arithmetic intensity가 약 1이다. [arch-foundations 22](/learning-website/arch-foundations/22-roofline-for-dl/#llm-prefill-vs-decode)에서 본 대로 tokens/s 상한은 메모리 대역폭 / (weight + KV cache)로 정해진다.
+- **KV cache 관리**: 예제 3의 GB 단위 KV cache를 줄이고 관리하는 것이 serving의 핵심이다. GQA, KV cache quantization, PagedAttention(vLLM), StreamingLLM(attention sink) 등이 이후 강의에서 나온다.
+- **효율적인 attention**: 긴 context에서 attention이 지배하므로 FlashAttention처럼 $T \times T$ 행렬을 만들지 않고 tile로 계산한다. 11번 레슨(#3-im2col-conv를-gemm으로)의 partial im2col과 같은 아이디어(큰 중간 버퍼 대신 tile 재사용)다.
+- **Speculative decoding, KD**: 작은 draft 모델로 여러 token을 제안하고 큰 모델로 한 번에 검증한다. draft 모델을 만드는 데 09번 레슨의 knowledge distillation이 쓰인다.
+
+## 체크 퀴즈
+
+<Quiz
+  q="48 layers, KV head 8개, head 차원 128인 GQA 모델을 FP16으로 context 8192 token, batch 1로 실행한다. KV cache 크기는?"
+  options={['0.75 GiB', '6 GiB', '1.5 GiB', '3 GiB']}
+  answer={2}
+  explain="2 × 48 × 8 × 128 × 2 B = 196,608 B/token, × 8192 = 1.5 GiB. 0.75 GiB는 K와 V 중 하나만 센 값(2를 빼먹음)이고, 3 GiB는 FP32(4 byte)로 계산한 값이다. 6 GiB는 query head 32개를 KV head 수로 넣은 값인데, GQA에서 cache에 저장하는 것은 KV head뿐이다."
+/>
+
+<Quiz
+  q="d = 2048, SwiGLU FFN hidden 5632인 decoder layer 하나(MHA)의 파라미터 수는? (norm은 무시)"
+  options={['약 51.4M', '약 39.8M', '약 38.8M', '약 16.8M']}
+  answer={0}
+  explain="attention 4d^2 = 16,777,216, FFN 3df = 34,603,008, 합 51,380,224. 39.8M은 FFN을 행렬 2개(2df)로 센 값인데 SwiGLU는 gate, up, down 세 개다. 38.8M은 attention을 d^2 하나로 센 값이다(Q, K, V, O 네 개). 16.8M은 attention만 센 값이다."
+/>
+
+<Quiz
+  q="attention score를 sqrt(d_k)로 나누지 않으면 d_k가 클 때 어떤 문제가 생기나?"
+  options={['causal mask가 적용되지 않는다', 'attention 가중치의 행 합이 1이 아니게 된다', 'KV cache 크기가 d_k배 커진다', 'score의 분산이 d_k에 비례해 커져 softmax가 거의 one-hot이 되고 gradient가 매우 작아진다']}
+  answer={3}
+  explain="원소가 분산 1인 q, k의 내적은 분산이 d_k다. score 차이가 커지면 softmax 출력이 하나에 몰리고, softmax의 gradient가 0에 가까워져 학습이 잘 안 된다. softmax는 나누든 안 나누든 행 합이 1이고, mask와 KV cache 크기는 이 scaling과 관계없다."
+/>
+
+<Quiz
+  q="학습 연산 예산이 6 × 10^22 FLOPs다. C = 6ND, D = 20N(Chinchilla)을 따를 때 compute-optimal 모델 크기는 대략?"
+  options={['약 39B', '약 22B', '약 55B', '약 100B']}
+  answer={1}
+  explain="6 × N × 20N = 120 N^2 = 6 × 10^22이므로 N^2 = 5 × 10^20, N은 약 2.2 × 10^10 = 22B, D는 약 447B token. 약 55B는 6을 빼먹고 20N^2 = C로 푼 값, 약 100B는 D = 20N을 빼먹고 6N^2 = C로 푼 값, 약 39B는 forward만 센 C = 2ND로 푼 값이다."
+/>
+
+## 서술형
+
+### 문제. 휴대폰에서 3B LLM 돌리기
+
+LLaMA-3.2-3B와 비슷한 모델: $d = 3072$, $L = 28$, query head 24개, KV head 8개, head 차원 128, SwiGLU hidden $f = 8192$, vocabulary $V = 128{,}256$, embedding과 lm_head는 **공유**(tied).
+
+(a) layer 하나의 파라미터 수를 구하라. $W_K, W_V$의 출력 차원이 KV head 수 때문에 $d$가 아님에 주의한다. 전체 파라미터 수는? (norm은 layer당 $2d$, 마지막에 $d$)
+
+(b) weight를 INT4(원소당 0.5 B, scale 등 부가 정보 무시)로 저장하면 몇 GB인가?
+
+(c) FP16 KV cache의 token당 크기와, context 8192에서의 크기를 구하라. 같은 모델이 MHA(KV head 24개)였다면?
+
+(d) 메모리 대역폭 60 GB/s인 휴대폰에서 decode는 token마다 weight 전체와 KV cache 전체를 한 번 읽는다고 하자. context가 거의 비었을 때와 context 8192일 때 tokens/s 상한을 구하라.
+
+<details>
+<summary>풀이 보기</summary>
+
+**(a)**
+
+- $W_Q$: $d \times d = 9{,}437{,}184$
+- $W_K$, $W_V$: $d \times (8 \cdot 128) = 3072 \times 1024 = 3{,}145{,}728$씩
+- $W_O$: $9{,}437{,}184$
+- attention 합: $25{,}165{,}824$
+- FFN: $3 \cdot 3072 \cdot 8192 = 75{,}497{,}472$
+- norm: $6{,}144$
+- layer 하나: $100{,}669{,}440$
+
+전체: $28 \times 100{,}669{,}440 = 2{,}818{,}744{,}320$에 embedding $128{,}256 \times 3072 = 394{,}002{,}432$ (tied라 한 번만), 마지막 norm 3,072를 더해 $3{,}212{,}749{,}824$, 약 3.21B. vocabulary가 커서 embedding이 전체의 12%다.
+
+**(b)** $3.2127 \times 10^9 \times 0.5 = 1.606 \times 10^9$ B, 약 1.61 GB. FP16(6.4 GB)이면 휴대폰 메모리에 부담이지만 INT4면 들어간다.
+
+**(c)** $2 \cdot 28 \cdot 8 \cdot 128 \cdot 2 = 114{,}688$ B/token. context 8192면 $939{,}524{,}096$ B = 0.875 GiB (약 0.94 GB). MHA면 KV head가 3배라 2.625 GiB.
+
+**(d)**
+
+- context 거의 0: $60 \times 10^9 / 1.606 \times 10^9 \approx 37$ tokens/s
+- context 8192: 읽는 양 $1.606 + 0.940 = 2.546$ GB → $60 / 2.546 \approx 23.6$ tokens/s
+
+context가 길어지면 KV cache를 읽는 비용이 weight의 절반을 넘어 속도가 37에서 24 tokens/s로 떨어진다. MHA였다면 KV cache가 2.82 GB라 $60 / 4.43 \approx 13.5$ tokens/s다. GQA와 KV cache quantization이 edge LLM에서 중요한 이유다.
+
+</details>
+
+## 더 읽을거리
+
+- [MIT 6.5940 Fall 2026 코스 페이지](https://hanlab.mit.edu/courses/2026-fall-65940)
+- [Attention Is All You Need (Vaswani et al., 2017)](https://arxiv.org/abs/1706.03762)
+- [RoFormer: Enhanced Transformer with Rotary Position Embedding (Su et al., 2021)](https://arxiv.org/abs/2104.09864)
+- [GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints (Ainslie et al., 2023)](https://arxiv.org/abs/2305.13245)
+- [Training Compute-Optimal Large Language Models (Chinchilla, Hoffmann et al., 2022)](https://arxiv.org/abs/2203.15556)
+- [LLaMA: Open and Efficient Foundation Language Models (Touvron et al., 2023)](https://arxiv.org/abs/2302.13971)
+- [GLU Variants Improve Transformer (Shazeer, 2020)](https://arxiv.org/abs/2002.05202)
