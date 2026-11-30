@@ -1,0 +1,412 @@
+---
+title: "Lec 11. TinyEngine and Parallel Processing"
+description: "MIT 6.5940 Fall 2026 Lecture 11. 같은 모델이라도 실행 엔진이 속도와 메모리를 정한다. loop 최적화, SIMD, multithreading을 conv kernel에 적용하고, im2col, in-place depthwise conv, data layout, Winograd, code generation을 메모리와 연산 수로 유도하기"
+track: efficientml
+module: inference
+est: 40min
+prereq: [efficientml/10-mcunet, arch-foundations/12-tiling-and-fusion, arch-foundations/16-simd]
+sidebar:
+  order: 11
+---
+import Quiz from '../../../components/Quiz.astro';
+import YouTube from '../../../components/YouTube.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<YouTube id="EHsWS2OYk0g" title="EfficientML.ai Lecture 11 - TinyEngine and Parallel Processing (MIT 6.5940 Fall 2026)" />
+
+<Aside type="note" title="이 레슨 쓰는 법">
+영상을 보고 아래 노트로 정리한 뒤 문제를 푼다. 노트는 강의를 옮겨 적은 것이 아니라 강의가 다루는 주제를 이 사이트의 다른 레슨과 이어서 다시 유도한 것이다. 슬라이드는 [코스 페이지](https://hanlab.mit.edu/courses/2026-fall-65940)에 있다.
+</Aside>
+
+## 왜 필요한가
+
+10번 레슨에서 TinyNAS로 SRAM과 flash에 맞는 모델을 골랐다. 하지만 그 모델을 **어떻게 실행하느냐**에 따라 peak memory와 latency가 몇 배씩 달라진다. 범용 interpreter(예: TensorFlow Lite Micro)는 모든 op의 kernel을 binary에 넣고, 실행 중에 그래프를 해석하고, 어떤 shape에도 돌아가는 일반 kernel을 쓴다. MCU에서는 이 오버헤드가 그대로 SRAM, flash, cycle 낭비다. 이 레슨은 Part A에서 배운 loop 최적화, SIMD, multicore를 conv kernel에 적용하고, TinyEngine이 메모리를 줄이는 기법(in-place depthwise, partial im2col, code generation)을 숫자로 확인한다.
+
+## 직관: 같은 레시피, 다른 주방
+
+```text
+ 모델 = 레시피 (무엇을 계산할지)        엔진 = 주방 운영 (어떻게 계산할지)
+
+ 범용 interpreter                       TinyEngine (code generation)
+ ┌──────────────────────────────┐      ┌──────────────────────────────┐
+ │ 매 요리마다 레시피 책을 펼쳐   │      │ 이 레시피만 위한 동선을        │
+ │ 다음 단계를 읽음 (그래프 해석) │      │ 미리 짜 둠 (컴파일 타임 계획)  │
+ │ 모든 도구를 다 꺼내 둠         │      │ 쓰는 도구만 둠 (필요한 kernel) │
+ │ 그릇을 단계마다 새로 꺼냄      │      │ 같은 그릇을 재사용 (in-place)  │
+ └──────────────────────────────┘      └──────────────────────────────┘
+```
+
+계산 결과는 같다. 다른 것은 **binary 크기, peak SRAM, 명령어 수**다.
+
+## 정식 설명
+
+### 용어
+
+**Inference engine (추론 엔진)**: 학습된 모델을 받아 특정 하드웨어에서 실행하는 소프트웨어. kernel 구현, 메모리 배치, 실행 순서를 정한다.
+*Software that executes a trained model on target hardware, deciding kernels, memory layout and schedule.*
+
+**Kernel**: conv, matmul 같은 op 하나를 실제로 계산하는 함수.
+
+**Interpreter (인터프리터)**: 모델 그래프를 실행 시간에 읽어 op마다 해당 kernel을 호출하는 방식.
+
+**Code generation (코드 생성)**: 모델 구조와 shape를 컴파일 타임에 알고, 그 모델 전용 C 코드를 만들어 컴파일하는 방식.
+*Emitting model-specific source code at compile time instead of interpreting a graph at runtime.*
+
+**Loop unrolling (루프 풀기)**: loop body를 여러 번 복사해 반복 횟수를 줄이고, 반복마다 붙는 증가, 비교, 분기 명령을 나눠 갖게 하는 변환.
+*Replicating the loop body to amortize per-iteration overhead (increment, compare, branch).*
+
+**im2col (image to column)**: conv 입력에서 각 출력 위치가 보는 $K \times K \times C$ 영역을 한 줄로 펼쳐 행렬로 만들고, conv를 GEMM 하나로 바꾸는 변환.
+
+**In-place depthwise convolution**: depthwise conv의 출력을 같은 버퍼의 입력 자리에 덮어써서 출력 버퍼를 따로 두지 않는 실행 방식.
+
+**Data layout (데이터 배치)**: 텐서를 메모리에 어떤 순서로 놓는가. NHWC는 한 픽셀의 channel들이 연속, NCHW는 한 channel의 픽셀들이 연속이다.
+
+**Winograd convolution**: 작은 출력 tile을 입력 변환, 원소곱, 출력 변환으로 계산해 곱셈 수를 줄이는 알고리즘.
+*A fast convolution algorithm that trades multiplications for additions via linear transforms on small tiles.*
+
+### 1. Loop 최적화
+
+conv는 결국 6중 loop다(출력 $H, W, M$, 입력 $C$, kernel $K, K$). Part A의 세 가지 도구가 그대로 쓰인다.
+
+- **Loop reordering**: 안쪽 loop가 메모리에서 연속인 차원을 돌도록 순서를 바꾼다. 원리는 [arch-foundations 11](/learning-website/arch-foundations/11-loop-order-matmul/#loop-interchange)과 같다.
+- **Loop tiling**: 출력을 tile로 나눠 tile에 필요한 입력과 weight가 cache(MCU에서는 SRAM과 register)에 머물게 한다. [arch-foundations 12](/learning-website/arch-foundations/12-tiling-and-fusion/#tiling-blocking).
+- **Loop unrolling**: 반복마다 body 명령 $b$개와 overhead 명령 $o$개가 있다면, $u$번 풀었을 때 MAC 하나당 명령 수는
+
+$$
+\frac{b \cdot u + o}{u} = b + \frac{o}{u}
+$$
+
+overhead가 $1/u$로 줄어든다. 대가는 코드 크기(flash)와 register 압박이다. code generation은 shape가 상수라 loop 경계를 알고 있으므로 남는 반복(remainder) 처리 없이 깔끔하게 풀 수 있다.
+
+### 2. SIMD와 multithreading
+
+- **SIMD**: [arch-foundations 16](/learning-website/arch-foundations/16-simd/#simd-정의)에서 본 것처럼 명령어 하나로 여러 원소를 처리한다. Cortex-M4/M7의 `SMLAD`는 16-bit 값 두 쌍을 곱해 32-bit 누적기에 더하는 명령이라, MAC 두 개를 한 번에 한다. INT8 값은 16-bit로 부호 확장해서 넣는다. 그래서 MCU kernel은 입력 두 개를 묶어 처리하도록 짠다.
+- **Multithreading**: core가 여럿이면 출력 행이나 출력 channel을 나눠 맡긴다(Pthreads, OpenMP). speedup 한계와 false sharing은 [arch-foundations 17](/learning-website/arch-foundations/17-multicore-coherence/#speedup과-efficiency) 그대로다. 대부분의 MCU는 core가 하나라서 이 부분은 휴대폰, 노트북 CPU에서 주로 쓰인다.
+- **GPU (CUDA)**: 같은 아이디어를 수천 thread로 확장한 것이다. thread block이 출력 tile을 맡고, shared memory에 입력 tile을 올린다. SIMT와 coalescing은 arch-foundations 18, 19 레슨에서 봤다.
+
+### 3. im2col: conv를 GEMM으로
+
+입력 $H \times W \times C$, kernel $K \times K$, 출력 channel $M$, stride 1, same padding일 때
+
+$$
+\underbrace{X_{\text{col}}}_{(HW) \times (K^2 C)} \;\cdot\; \underbrace{W_{\text{mat}}}_{(K^2 C) \times M} \;=\; \underbrace{Y}_{(HW) \times M}
+$$
+
+GEMM은 tiling, SIMD가 잘 최적화된 kernel이 있어서 빠르다. 문제는 $X_{\text{col}}$의 크기다. 입력의 각 원소가 $K^2$개 출력 위치에서 쓰이므로 버퍼가 입력의 약 $K^2$배가 된다. 3×3이면 9배다. MCU에서는 감당할 수 없으므로 TinyEngine은 **partial im2col**을 쓴다: 출력 몇 픽셀(또는 한 줄)분만 펼쳐 계산하고 버퍼를 재사용한다. 1×1 pointwise conv는 NHWC에서 이미 $(HW) \times C$ 행렬이므로 im2col이 필요 없다.
+
+### 4. In-place depthwise convolution
+
+depthwise conv는 channel마다 독립이다. 출력 channel $c$는 입력 channel $c$만 읽는다. 그러므로
+
+1. 입력 channel $c$로 출력 channel $c$를 계산해 **channel 하나 크기**의 임시 버퍼에 쓴다.
+2. 입력 channel $c$는 더 이상 아무도 읽지 않으므로, 임시 버퍼를 그 자리에 복사한다.
+3. 다음 channel로 간다.
+
+메모리가 $\lvert A_{\text{in}} \rvert + \lvert A_{\text{out}} \rvert$에서 $\lvert A_{\text{in}} \rvert + H_{\text{out}} W_{\text{out}}$로 줄어든다(stride 1, 같은 크기일 때). 일반 conv는 출력 channel 하나가 **모든** 입력 channel을 읽으므로, 입력 일부를 덮어쓰면 다음 출력 channel 계산이 망가진다. in-place가 안 된다.
+
+10번 레슨(#patch-based-inference-mcunetv2)의 patch-based inference가 **공간**을 나눠 peak를 줄였다면, in-place depthwise는 **channel** 단위로 버퍼 수명을 짧게 만들어 peak를 줄인다.
+
+### 5. Data layout: NHWC vs NCHW
+
+- **Pointwise (1×1) conv**: 출력 한 픽셀 = 그 픽셀의 channel 벡터와 weight의 dot product. NHWC면 channel이 연속이라 SIMD load가 쉽다.
+- **Depthwise conv**: 한 channel 안에서 $K \times K$ 공간 이웃을 읽는다. NCHW처럼 channel 하나의 픽셀이 연속이면 좋다.
+
+한 모델에 둘이 번갈아 나오므로(inverted residual block), TinyEngine은 기본을 NHWC로 두고, depthwise는 channel 하나를 임시 버퍼로 옮겨(사실상 그 channel을 NCHW로 바꿔) 계산한 뒤 돌려 쓴다. in-place 임시 버퍼가 layout 변환 버퍼를 겸하는 셈이다.
+
+### 6. Winograd convolution
+
+1D로 먼저 보자. 출력 2개, filter 3개인 $F(2, 3)$:
+
+$$
+y_0 = d_0 g_0 + d_1 g_1 + d_2 g_2, \qquad y_1 = d_1 g_0 + d_2 g_1 + d_3 g_2
+$$
+
+직접 계산은 곱셈 6번이다. Winograd는
+
+$$
+m_1 = (d_0 - d_2) g_0,\quad m_2 = (d_1 + d_2)\tfrac{g_0 + g_1 + g_2}{2},\quad m_3 = (d_2 - d_1)\tfrac{g_0 - g_1 + g_2}{2},\quad m_4 = (d_1 - d_3) g_2
+$$
+
+$$
+y_0 = m_1 + m_2 + m_3, \qquad y_1 = m_2 - m_3 - m_4
+$$
+
+로 곱셈 4번이다($g$ 쪽 식은 weight가 고정이니 미리 계산). 대입해서 확인하면 $m_2 + m_3 = d_1 g_1 + d_2 (g_0 + g_2)$라서 $y_0$가 맞게 나온다.
+
+행렬로 쓰면 $Y = A^\top \big[ (G g) \odot (B^\top d) \big]$, 2D $F(2 \times 2, 3 \times 3)$는
+
+$$
+Y = A^\top \Big[ (G g G^\top) \odot (B^\top d B) \Big] A
+$$
+
+입력 tile $4 \times 4$, 출력 tile $2 \times 2$. 원소곱이 16번이고, 직접 계산은 $4 \times 9 = 36$번이므로 곱셈이 2.25배 준다. 대신 입력 변환과 출력 변환에 덧셈이 들어간다. 일반 conv에서는 변환된 입력 tile 하나를 출력 channel $M$개가 같이 쓰므로 변환 비용이 나뉘지만, depthwise에서는 나눌 상대가 없다.
+
+### 7. TinyEngine: code generation과 memory scheduling
+
+- **Code generation**: 모델에 실제로 나오는 op, shape 조합의 kernel만 생성한다. interpreter와 쓰지 않는 kernel이 빠지므로 flash가 줄고, loop 경계가 상수라 unrolling과 SIMD 배치를 kernel마다 맞출 수 있다.
+- **Memory scheduling**: 전체 layer의 activation 수명을 컴파일 타임에 알고 SRAM 배치를 미리 정한다. im2col 버퍼 같은 임시 공간은 네트워크 전체에서 가장 큰 layer에 맞춰 한 번만 잡고 재사용한다.
+- 결과적으로 TinyEngine은 같은 모델에서 interpreter 기반 엔진보다 peak SRAM이 작고 빠르다. 그만큼 10번 레슨의 TinyNAS가 더 큰 모델을 고를 수 있다. 모델과 엔진을 같이 설계해야 하는 이유다.
+
+## Worked example
+
+### 예제 1. im2col 버퍼 크기
+
+입력 $32 \times 32 \times 16$, 3×3 conv, 출력 channel 32, stride 1, same padding, INT8.
+
+- 입력: $32 \cdot 32 \cdot 16 = 16{,}384$ B
+- $X_{\text{col}}$: 행 $32 \cdot 32 = 1{,}024$, 열 $3 \cdot 3 \cdot 16 = 144$ → $1{,}024 \times 144 = 147{,}456$ B. 입력의 9배.
+- 출력 한 줄분만 펼치는 partial im2col: $32 \times 144 = 4{,}608$ B.
+
+SRAM 256 KB MCU에서 147 KB 버퍼는 다른 activation과 같이 둘 수 없다. 4.6 KB면 된다.
+
+### 예제 2. In-place depthwise
+
+입력 $40 \times 40 \times 96$, 3×3 depthwise, stride 1, same padding.
+
+- out-of-place: 입력 $153{,}600$ + 출력 $153{,}600$ = $307{,}200$ B
+- in-place: 버퍼 $153{,}600$ + 임시 버퍼(channel 하나) $40 \cdot 40 = 1{,}600$ = $155{,}200$ B
+
+거의 절반이다.
+
+### 예제 3. Winograd 곱셈 수
+
+출력 $56 \times 56$, 64 → 64 channel, 3×3 conv.
+
+- 직접: $56^2 \cdot 64 \cdot 64 \cdot 9 = 115{,}605{,}504$
+- Winograd $F(2 \times 2, 3 \times 3)$: tile $28^2 = 784$개, tile마다 원소곱 16번을 $(C, M)$ 쌍마다: $784 \cdot 16 \cdot 64 \cdot 64 = 51{,}380{,}224$
+
+비율 2.25. 변환 덧셈(tile당 입력 32번, 출력 24번)은 입력 변환이 출력 channel 64개에, 출력 변환이 입력 channel 64개에 나뉘므로 상대적으로 작다.
+
+### 예제 4. Loop unrolling
+
+MAC 하나에 body 3개(load, load, MAC), 반복 overhead 3개(증가, 비교, 분기).
+
+| unroll $u$ | MAC당 명령 $3 + 3/u$ |
+|---|---|
+| 1 | 6.000 |
+| 2 | 4.500 |
+| 4 | 3.750 |
+| 8 | 3.375 |
+
+4번 풀면 1.6배 빨라진다(6 / 3.75). 더 풀어도 body 3개 아래로는 내려가지 않는다. 그 아래로 가려면 SIMD로 body 자체를 줄여야 한다(SMLAD는 MAC 두 개를 명령 하나로).
+
+## 코드
+
+```python
+import numpy as np
+rng = np.random.default_rng(0)
+
+# 1) im2col: conv를 GEMM 하나로 바꾸기 (NHWC, INT8 가정 -> 1 byte/원소)
+def conv_naive(x, w, pad=1):
+    H, W, C = x.shape; K, _, _, M = w.shape
+    xp = np.pad(x, ((pad, pad), (pad, pad), (0, 0)))
+    y = np.zeros((H, W, M), dtype=np.int32)
+    for i in range(H):
+        for j in range(W):
+            for m in range(M):
+                y[i, j, m] = np.sum(xp[i:i+K, j:j+K, :] * w[:, :, :, m])
+    return y
+
+def im2col(x, K=3, pad=1, rows=None):
+    H, W, C = x.shape
+    xp = np.pad(x, ((pad, pad), (pad, pad), (0, 0)))
+    rows = range(H) if rows is None else rows
+    return np.stack([xp[i:i+K, j:j+K, :].reshape(-1) for i in rows for j in range(W)])
+
+x = rng.integers(-8, 8, size=(32, 32, 16)).astype(np.int32)
+w = rng.integers(-8, 8, size=(3, 3, 16, 32)).astype(np.int32)
+cols = im2col(x)                                   # (H*W, K*K*C)
+y_gemm = (cols @ w.reshape(-1, 32)).reshape(32, 32, 32)
+print("im2col + GEMM == naive conv:", np.array_equal(y_gemm, conv_naive(x, w)))
+print(f"input {x.size:,} B, full im2col buffer {cols.shape} = {cols.size:,} B ({cols.size / x.size:.0f}x)")
+row = im2col(x, rows=[0])                          # 출력 한 줄분만 펼치기 (partial im2col)
+print(f"partial im2col (one output row) {row.shape} = {row.size:,} B")
+
+# 2) In-place depthwise conv: 채널 하나 크기의 임시 버퍼만 쓰고 결과를 입력 자리에 덮어쓴다
+def dw_out_of_place(x, w):
+    H, W, C = x.shape
+    xp = np.pad(x, ((1, 1), (1, 1), (0, 0)))
+    y = np.zeros_like(x)
+    for c in range(C):
+        for i in range(H):
+            for j in range(W):
+                y[i, j, c] = np.sum(xp[i:i+3, j:j+3, c] * w[:, :, c])
+    return y
+
+def dw_in_place(buf, w):
+    H, W, C = buf.shape
+    tmp = np.zeros((H, W), dtype=buf.dtype)        # 채널 하나 크기
+    for c in range(C):
+        xp = np.pad(buf[:, :, c], 1)                # 채널 c의 입력 (계산 중엔 아직 덮어쓰지 않음)
+        for i in range(H):
+            for j in range(W):
+                tmp[i, j] = np.sum(xp[i:i+3, j:j+3] * w[:, :, c])
+        buf[:, :, c] = tmp                          # 채널 c는 다시 안 읽으므로 덮어써도 된다
+    return tmp.size
+
+x = rng.integers(-8, 8, size=(40, 40, 96)).astype(np.int32)
+wd = rng.integers(-8, 8, size=(3, 3, 96)).astype(np.int32)
+ref = dw_out_of_place(x, wd)
+buf = x.copy(); tmp_size = dw_in_place(buf, wd)
+print("\nin-place depthwise == out-of-place:", np.array_equal(buf, ref))
+print(f"out-of-place: in {x.size:,} + out {ref.size:,} = {x.size + ref.size:,} B")
+print(f"in-place:     buffer {x.size:,} + temp {tmp_size:,} = {x.size + tmp_size:,} B")
+
+# 3) Winograd F(2x2, 3x3): 출력 2x2를 곱셈 16번으로 (직접 계산은 36번)
+BT = np.array([[1, 0, -1, 0], [0, 1, 1, 0], [0, -1, 1, 0], [0, 1, 0, -1]], dtype=float)
+G  = np.array([[1, 0, 0], [0.5, 0.5, 0.5], [0.5, -0.5, 0.5], [0, 0, 1]])
+AT = np.array([[1, 1, 1, 0], [0, 1, -1, -1]], dtype=float)
+d = rng.integers(-8, 8, size=(4, 4)).astype(float)   # 입력 tile 4x4
+g = rng.integers(-8, 8, size=(3, 3)).astype(float)   # 3x3 filter
+U = G @ g @ G.T                                     # filter 변환 (미리 한 번)
+V = BT @ d @ BT.T                                   # 입력 변환
+Y = AT @ (U * V) @ AT.T                             # 원소곱 16번 -> 출력 변환
+direct = np.array([[np.sum(d[i:i+3, j:j+3] * g) for j in range(2)] for i in range(2)])
+print("\nWinograd F(2x2,3x3) == direct:", np.allclose(Y, direct))
+adds = lambda M: int(sum(np.count_nonzero(r) - 1 for r in M))
+in_adds = adds(BT) * 4 * 2                          # BT@d (열 4개) 와 (.)@B (행 4개)
+out_adds = adds(AT) * 4 + adds(AT) * 2              # AT@M (열 4개) 와 (.)@A (행 2개)
+print(f"mults per 2x2 output tile: direct 36, Winograd 16 -> {36 / 16:.2f}x fewer")
+print(f"transform adds per tile: input {in_adds}, output {out_adds}")
+H, Cin, Cout = 56, 64, 64
+dm = H * H * Cin * Cout * 9; wm = (H // 2) ** 2 * 16 * Cin * Cout
+print(f"layer 56x56, 64->64: direct {dm:,} mults, Winograd {wm:,} mults")
+
+# 4) Loop unrolling: 반복마다 붙는 loop overhead(증가, 비교, 분기)를 나눠 갖기
+body, overhead = 3, 3                               # MAC 하나당 (load, load, mac) + (inc, cmp, branch)
+for u in (1, 2, 4, 8):
+    per_mac = (body * u + overhead) / u
+    print(f"unroll {u}: {per_mac:.3f} instructions per MAC")
+```
+
+```text
+im2col + GEMM == naive conv: True
+input 16,384 B, full im2col buffer (1024, 144) = 147,456 B (9x)
+partial im2col (one output row) (32, 144) = 4,608 B
+
+in-place depthwise == out-of-place: True
+out-of-place: in 153,600 + out 153,600 = 307,200 B
+in-place:     buffer 153,600 + temp 1,600 = 155,200 B
+
+Winograd F(2x2,3x3) == direct: True
+mults per 2x2 output tile: direct 36, Winograd 16 -> 2.25x fewer
+transform adds per tile: input 32, output 24
+layer 56x56, 64->64: direct 115,605,504 mults, Winograd 51,380,224 mults
+unroll 1: 6.000 instructions per MAC
+unroll 2: 4.500 instructions per MAC
+unroll 4: 3.750 instructions per MAC
+unroll 8: 3.375 instructions per MAC
+```
+
+볼 포인트:
+- im2col + GEMM과 in-place depthwise 모두 결과가 기준 구현과 **비트 단위로 같다**. 엔진 최적화는 계산 결과를 바꾸지 않고 메모리와 속도만 바꾼다(Winograd는 실수 연산이라 `allclose`로 비교했다).
+- 이 코드는 Python이라 실제 속도는 의미가 없다. 메모리 크기와 연산 수만 보면 된다. MCU에서의 속도 차이는 C로 짠 kernel과 SMLAD에서 나온다.
+
+## 흔한 오해
+
+<Aside type="caution" title="im2col은 conv를 빠르게 하는 표준이니 MCU에서도 그대로 쓰면 된다?">
+속도는 얻지만 버퍼가 입력의 약 K^2배다(3×3이면 9배). 서버 GPU는 메모리가 넉넉해서 괜찮지만 MCU에서는 이 버퍼 하나가 SRAM을 넘긴다. 한 줄이나 몇 픽셀씩만 펼치는 partial im2col로 버퍼를 작게 유지해야 한다.
+</Aside>
+
+<Aside type="caution" title="In-place는 아무 conv에나 쓸 수 있다?">
+depthwise처럼 출력 channel c가 입력 channel c만 읽을 때만 된다. 일반 conv와 pointwise conv는 출력 channel 하나가 모든 입력 channel을 읽으므로 입력을 덮어쓰면 다음 출력 channel 계산에 필요한 값이 사라진다.
+</Aside>
+
+<Aside type="caution" title="Winograd는 곱셈이 2.25배 줄어드니 항상 2.25배 빠르다?">
+변환 덧셈이 추가되고, 변환된 weight가 3×3에서 4×4로 커져 메모리도 늘어난다. 변환 과정에서 값의 범위가 커져서 INT8 양자화와도 잘 안 맞는다. depthwise에서는 변환 비용을 나눌 channel이 없어 이득이 더 작다. 3×3 일반 conv이고, channel이 많고, 정밀도 여유가 있을 때 효과가 크다.
+</Aside>
+
+<Aside type="caution" title="Loop unrolling은 많이 할수록 좋다?">
+overhead는 b + o/u에서 o/u만 줄인다. body가 남으므로 효과가 금방 포화하고, 코드가 커져 flash와 instruction cache를 차지하고 register가 모자라 spill이 생긴다. 보통 SIMD 폭이나 register 수에 맞춰 적당히 푼다.
+</Aside>
+
+## Efficient ML 연결
+
+- **Lec 12~13 (Transformer, LLM 배포)**: LLM 추론 엔진(llama.cpp, TensorRT-LLM, vLLM)도 같은 질문을 한다. 어떤 layout으로 놓고, 어떤 kernel을 fuse하고, SIMD/tensor core를 어떻게 채울지. llama.cpp의 양자화 matmul kernel은 이 레슨의 unrolling, SIMD를 ARM NEON, AVX에서 하는 것이다.
+- **FlashAttention**: attention을 tile 단위로 계산해 $N \times N$ 중간 행렬을 메모리에 만들지 않는다. im2col 버퍼를 통째로 만들지 않는 partial im2col, patch-based inference와 같은 생각(큰 중간 버퍼 대신 tile을 재사용)이다.
+- **컴파일러 (TVM, MLIR)**: TinyEngine의 code generation을 일반화하면 모델과 하드웨어마다 loop 순서, tile 크기, unroll 횟수를 자동 탐색하는 tensor compiler가 된다. 07, 08번 레슨의 NAS가 모델 구조를 탐색했다면 이쪽은 실행 스케줄을 탐색한다.
+- **Roofline**: 이 레슨의 최적화는 대부분 같은 연산을 더 적은 명령과 메모리 접근으로 하는 것이다. memory-bound layer(depthwise)에서는 layout과 in-place가, compute-bound layer(3×3 conv)에서는 SIMD와 Winograd가 효과가 크다. [arch-foundations 22](/learning-website/arch-foundations/22-roofline-for-dl/#worked-example-1-mobilenet-블록)의 MobileNet 블록 분석과 이어진다.
+
+## 체크 퀴즈
+
+<Quiz
+  q="입력 16 × 16 × 24(INT8), 3 × 3 conv, 출력 channel 48, stride 1, same padding이다. 전체 im2col 버퍼 크기는?"
+  options={['6,144 B', '110,592 B', '3,456 B', '55,296 B']}
+  answer={3}
+  explain="행은 출력 위치 수 16 × 16 = 256, 열은 3 × 3 × 24 = 216. 256 × 216 = 55,296 B로 입력 6,144 B의 9배다. 6,144는 K^2를 빼먹은 입력 크기, 110,592는 열에 입력 channel 대신 출력 channel 48을 넣은 값, 3,456은 출력 한 줄(16 × 216)만 펼친 partial im2col 크기다."
+/>
+
+<Quiz
+  q="입력 20 × 20 × 128(INT8)에 3 × 3 depthwise conv(stride 1, same padding)를 in-place로 실행할 때 필요한 SRAM은?"
+  options={['102,400 B', '51,600 B', '51,200 B', '51,328 B']}
+  answer={1}
+  explain="입력 버퍼 20 × 20 × 128 = 51,200에 channel 하나 크기의 임시 버퍼 20 × 20 = 400을 더해 51,600 B. 102,400은 out-of-place(입력 + 출력)이고, 51,200은 임시 버퍼를 빼먹은 값이다. 51,328은 임시 버퍼를 픽셀 하나의 channel 벡터(128)로 잡은 값인데, 3 × 3 depthwise의 출력 픽셀은 이웃 픽셀의 입력도 읽으므로 픽셀 단위로 덮어쓰면 아직 계산하지 않은 이웃의 입력이 망가진다. channel 하나를 다 계산할 때까지 그 channel의 입력을 보존해야 해서 channel 하나 크기의 버퍼가 필요하다."
+/>
+
+<Quiz
+  q="일반 3 × 3 conv(입력 channel 여러 개 → 출력 channel 여러 개)에 in-place 실행을 그대로 적용할 수 없는 이유는?"
+  options={['출력 channel 하나를 계산하는 데 모든 입력 channel이 필요해서, 입력 일부를 덮어쓰면 다음 출력 channel 계산에 쓸 값이 사라지기 때문', 'kernel이 3 × 3이라 padding이 필요하기 때문', '일반 conv는 im2col로만 구현할 수 있기 때문', '일반 conv의 출력이 항상 입력보다 커서 같은 버퍼에 들어가지 않기 때문']}
+  answer={0}
+  explain="depthwise는 출력 channel c가 입력 channel c만 읽으므로 계산이 끝난 channel을 덮어써도 안전하다. 일반 conv는 모든 출력 channel이 모든 입력 channel을 읽는다. padding은 depthwise에도 있고, 출력이 입력보다 작은 경우(channel 감소)에도 같은 이유로 안 된다."
+/>
+
+<Quiz
+  q="어떤 loop에서 MAC 하나당 body 명령이 1개, 반복마다 overhead 명령이 2개다. 8번 unroll하면 unroll하지 않을 때보다 몇 배 빨라지나? (명령 수에 비례한다고 가정)"
+  options={['1.25배', '2.4배', '3배', '8배']}
+  answer={1}
+  explain="unroll 없이 MAC당 1 + 2 = 3 명령, 8번 풀면 1 + 2/8 = 1.25 명령. 3 / 1.25 = 2.4배. 1.25는 unroll 후 MAC당 명령 수를 speedup으로 착각한 값, 3배는 overhead가 완전히 사라진다고 본 값, 8배는 unroll 횟수를 그대로 speedup으로 본 값이다."
+/>
+
+## 서술형
+
+### 문제. Inverted residual block을 TinyEngine식으로 실행하기
+
+입력 $X$: $24 \times 24 \times 32$, INT8. block 구성:
+
+1. pointwise expand (1×1, 32 → 192) → $E$: $24 \times 24 \times 192$
+2. 3×3 depthwise (stride 1, same padding) → $D$: $24 \times 24 \times 192$
+3. pointwise project (1×1, 192 → 32) → $P$: $24 \times 24 \times 32$
+4. 출력 $= P + X$ (residual). 그래서 $X$는 4단계까지 살아 있어야 한다.
+
+(a) 모든 layer를 out-of-place로 실행할 때 단계별 SRAM과 peak를 구하라. (residual 덧셈은 $P$ 버퍼에 바로 더한다고 본다.)
+
+(b) depthwise만 in-place로 바꾸면 단계별 SRAM과 peak는? peak가 어느 단계로 옮겨 가는가?
+
+(c) project 단계에서 출력 픽셀 하나는 같은 위치의 $D$ channel 벡터만 읽는다. 이를 이용해 project + residual을 $X$ 버퍼에 바로 써서 $P$ 버퍼를 없애면 peak는?
+
+(d) depthwise layer에 Winograd $F(2 \times 2, 3 \times 3)$를 쓰면 곱셈 수는 직접 계산의 몇 배인가? tile당 변환 덧셈(입력 32, 출력 24)을 생각할 때, 일반 conv보다 이득이 작은 이유를 설명하라.
+
+<details>
+<summary>풀이 보기</summary>
+
+**(a)** $\lvert X \rvert = 18{,}432$, $\lvert E \rvert = \lvert D \rvert = 110{,}592$, $\lvert P \rvert = 18{,}432$.
+
+- expand: $X + E = 129{,}024$
+- depthwise: $X$(residual로 살아 있음) $+ E + D = 239{,}616$
+- project: $X + D + P = 147{,}456$
+
+peak = 239,616 B (약 234 KB), depthwise 단계. residual 때문에 $X$가 계속 자리를 차지한다는 점이 02번 레슨(#문제-inverted-residual-block의-peak-memory)과 같다.
+
+**(b)** depthwise: $X + E$(덮어써서 $D$가 됨) $+ 24 \cdot 24 = 18{,}432 + 110{,}592 + 576 = 129{,}600$.
+
+- expand 129,024, depthwise 129,600, project 147,456
+
+peak = 147,456 B (144 KB)로 줄고, 이제 project 단계가 peak다.
+
+**(c)** 픽셀 $(i, j)$에서 $D[i, j, :]$로 $P[i, j, :]$ 32개를 계산하고 $X[i, j, :]$에 더해 그 자리에 쓴다. $X[i, j, :]$는 이 픽셀에서만 쓰이므로 덮어써도 된다. 필요한 것은 $X + D$ (+ 픽셀 하나의 출력 32 B) $= 129{,}024 + 32 = 129{,}056$.
+
+단계별 최댓값은 depthwise의 129,600 B (약 127 KB)가 peak가 된다. (a)의 234 KB에서 절반 가까이 줄었다.
+
+**(d)** 직접: $24^2 \cdot 192 \cdot 9 = 995{,}328$. Winograd: channel마다 tile $12^2 = 144$개, tile당 16번 → $144 \cdot 16 \cdot 192 = 442{,}368$. 곱셈은 $995{,}328 / 442{,}368 = 2.25$배 준다.
+
+하지만 depthwise는 tile 하나, channel 하나마다 변환된 입력을 원소곱 16번에 한 번만 쓴다. 그래서 tile·channel마다 곱셈 16 + 덧셈 56(32 + 24)이 들어 직접 계산의 MAC 36번과 비교해 이득이 거의 없거나 오히려 손해다. 일반 conv에서는 변환된 입력 tile 하나를 출력 channel $M$개가 같이 쓰고, 출력 변환은 입력 channel $C$개를 다 더한 뒤 한 번만 하므로 변환 비용이 $M$, $C$로 나뉜다. 게다가 depthwise는 원래 memory-bound라 곱셈을 줄여도 latency가 잘 안 준다.
+
+</details>
+
+## 더 읽을거리
+
+- [MIT 6.5940 Fall 2026 코스 페이지](https://hanlab.mit.edu/courses/2026-fall-65940)
+- [MCUNet: Tiny Deep Learning on IoT Devices (Lin et al., 2020)](https://arxiv.org/abs/2007.10319) — TinyEngine 설명 포함
+- [TinyEngine GitHub (mit-han-lab/tinyengine)](https://github.com/mit-han-lab/tinyengine)
+- [Fast Algorithms for Convolutional Neural Networks (Lavin & Gray, 2015)](https://arxiv.org/abs/1509.09308) — Winograd conv
+- [CMSIS-NN: Efficient Neural Network Kernels for Arm Cortex-M CPUs (Lai et al., 2018)](https://arxiv.org/abs/1801.06601)
