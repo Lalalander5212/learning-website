@@ -1,0 +1,344 @@
+---
+title: "Lec 9. Knowledge Distillation: 큰 모델의 지식을 작은 모델로"
+description: "MIT 6.5940 Fall 2026 Lecture 9. Temperature softmax와 KD loss의 gradient를 유도하고(높은 T에서 logit matching이 되는 이유), 무엇을 흉내 낼지(출력, 중간 feature, attention, 관계)와 self/online distillation을 정리하기"
+track: efficientml
+module: inference
+est: 40min
+prereq: [ml-basics/04-cross-entropy-softmax, efficientml/08-nas-part2]
+sidebar:
+  order: 9
+---
+import Quiz from '../../../components/Quiz.astro';
+import YouTube from '../../../components/YouTube.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<YouTube id="JIPaWplqj_A" title="EfficientML.ai Lecture 9 - Knowledge Distillation (MIT 6.5940 Fall 2026)" />
+
+<Aside type="note" title="이 레슨 쓰는 법">
+영상을 보고 아래 노트로 정리한 뒤 문제를 푼다. 노트는 강의를 옮겨 적은 것이 아니라 강의가 다루는 주제를 이 사이트의 다른 레슨과 이어서 다시 유도한 것이다. 슬라이드는 [코스 페이지](https://hanlab.mit.edu/courses/2026-fall-65940)에 있다.
+</Aside>
+
+## 왜 필요한가
+
+pruning, quantization, NAS로 만든 작은 모델은 같은 데이터로 처음부터 학습하면 큰 모델보다 정확도가 낮다. 그런데 이미 잘 학습된 큰 모델(teacher)이 있다면, 작은 모델(student)은 정답 label뿐 아니라 teacher의 **출력 분포**에서도 배울 수 있다. "이 사진은 고양이"라는 one-hot label보다 "고양이 70%, 호랑이 20%, 개 9%, 자동차 0.01%"라는 teacher 출력이 훨씬 많은 정보를 준다. 어떤 class끼리 비슷한지가 담겨 있기 때문이다. 이게 knowledge distillation(KD)이고, 08번 레슨(#once-for-all-ofa) OFA의 progressive shrinking, LLM의 소형 모델 학습에 모두 쓰인다.
+
+## 직관: 정답지 vs 선생님 풀이
+
+```text
+ label (one-hot)          teacher 출력 (T=1)         teacher 출력 (T=4)
+ 고양이   1               고양이   0.839             고양이   0.423
+ 호랑이   0               호랑이   0.114             호랑이   0.256
+ 개       0               개       0.042             개       0.200
+ 자동차   0               자동차   0.006             자동차   0.121
+ "정답만"                 "거의 정답만"               "고양이 다음은 호랑이, 개 순으로 비슷하다"
+```
+
+정답지는 맞다/틀리다만 알려 주지만, 선생님의 풀이에는 "이건 저것과 헷갈리기 쉽다"는 정보가 있다. 그런데 T=1의 teacher 출력은 정답 확률이 너무 커서 나머지 정보가 작은 숫자 속에 묻혀 있다. temperature $T$를 올리면 분포가 펴지면서 이 **dark knowledge**(오답 class들 사이의 상대적 크기)가 드러난다.
+
+## 정식 설명
+
+### 용어
+
+**Knowledge distillation (지식 증류)**: 학습된 teacher 모델의 출력(또는 중간 표현)을 목표로 삼아 student 모델을 학습하는 것.
+*Training a student model to mimic a trained teacher's outputs or internal representations.*
+
+**Teacher / student**: 지식을 주는 (보통 큰) 모델 / 받는 (보통 작은) 모델.
+
+**Temperature (온도)** $T$: softmax 전에 logit을 나누는 값. 클수록 분포가 평평해진다.
+
+**Soft target (소프트 타깃)**: teacher의 temperature softmax 출력. one-hot label(hard target)의 반대말.
+
+**Dark knowledge**: soft target에 담긴, 정답이 아닌 class들 사이의 상대적 확률 정보.
+
+**Transfer set**: distillation에 쓰는 입력 데이터. label이 없어도 teacher가 출력을 만들어 주므로 unlabeled 데이터를 쓸 수 있다.
+
+### Temperature softmax
+
+$$
+p_i^{(T)} = \frac{\exp(z_i / T)}{\sum_j \exp(z_j / T)}
+$$
+
+$T = 1$이면 보통 softmax([ml-basics 04](/learning-website/ml-basics/04-cross-entropy-softmax/#softmax)), $T \to \infty$면 모든 class가 $1/K$, $T \to 0$이면 argmax(one-hot)에 가까워진다. 순서는 바뀌지 않고 차이만 줄어든다.
+
+### KD loss
+
+$$
+L = \alpha \cdot \underbrace{\text{CE}\left(y,\; p_s^{(1)}\right)}_{\text{hard label}} + (1 - \alpha) \cdot \underbrace{T^2 \cdot \text{KL}\left(p_t^{(T)} \,\Vert\, p_s^{(T)}\right)}_{\text{soft target}}
+$$
+
+$\text{KL}(p_t \Vert p_s) = \sum_i p_{t,i}\log(p_{t,i}/p_{s,i})$. teacher는 고정이라 $\sum p_t \log p_t$는 상수이고, student에 대해서는 cross-entropy $-\sum_i p_{t,i}\log p_{s,i}$와 같다.
+
+### Gradient 유도와 T²의 이유
+
+student logit $z_i$에 대한 gradient. [ml-basics 04](/learning-website/ml-basics/04-cross-entropy-softmax/#gradient-유도)에서 $-\sum_i y_i \log \text{softmax}(z)_i$의 gradient가 $\text{softmax}(z) - y$였다. 여기서는 softmax 입력이 $z/T$이므로 chain rule로 $1/T$가 붙는다.
+
+$$
+\frac{\partial}{\partial z_i}\left[-\sum_j p_{t,j}\log p_{s,j}^{(T)}\right] = \frac{1}{T}\left(p_{s,i}^{(T)} - p_{t,i}^{(T)}\right)
+$$
+
+그리고 $T$가 크면 두 분포가 모두 $1/K$ 근처로 모여서 차이 $(p_s - p_t)$ 자체도 약 $1/T$배로 작아진다(아래). 그래서 soft target 항의 gradient는 대략 $1/T^2$로 줄어든다. **$T^2$를 곱하는 이유**는 이것을 되돌려, $T$를 바꿔도 hard label 항과의 비율($\alpha$)이 유지되게 하는 것이다.
+
+$$
+\frac{\partial L_{\text{KD}}}{\partial z_i} = T^2 \cdot \frac{1}{T}\left(p_{s,i}^{(T)} - p_{t,i}^{(T)}\right) = T\left(p_{s,i}^{(T)} - p_{t,i}^{(T)}\right)
+$$
+
+### 높은 T에서는 logit 맞추기가 된다
+
+logit의 평균을 0이라 하자(softmax는 상수를 더해도 같으므로 일반성을 잃지 않는다). $T \gg \lvert z_i \rvert$면 $e^{z_i/T} \approx 1 + z_i/T$, 분모 $\approx K + \sum_j z_j / T = K$이므로
+
+$$
+p_i^{(T)} \approx \frac{1}{K}\left(1 + \frac{z_i}{T}\right)
+$$
+
+대입하면
+
+$$
+T\left(p_{s,i} - p_{t,i}\right) \approx T \cdot \frac{z_{s,i} - z_{t,i}}{KT} = \frac{z_{s,i} - z_{t,i}}{K}
+$$
+
+이것은 $\frac{1}{2K}\sum_i (z_{s,i} - z_{t,i})^2$의 gradient다. 즉 $T$가 크면 KD는 **student logit을 teacher logit에 MSE로 맞추는 것**과 같아진다. 작은 $T$는 큰 logit(정답 근처) 위주로, 큰 $T$는 작은 logit(오답 class 사이의 관계)까지 고르게 맞춘다. 실전에서는 보통 $T = 2 \sim 8$.
+
+### 무엇을 흉내 낼까
+
+출력만 맞출 필요는 없다.
+
+| 대상 | 방법 | 비고 |
+|---|---|---|
+| 출력 logit / 확률 | 위의 KD loss | 가장 기본 |
+| 중간 feature map | $\lVert f_t - r(f_s) \rVert^2$ (FitNets) | channel 수가 다르면 1×1 conv 같은 regressor $r$로 맞춤 |
+| attention map | feature를 channel 방향으로 모아 만든 공간 지도를 맞춤 | 어디를 보는지 전달 |
+| gradient | 입력에 대한 gradient를 맞춤 | 결정 경계의 모양 전달 |
+| 관계 | 샘플 쌍 사이의 거리·각도를 맞춤(relational KD) | 표현 공간의 구조 전달 |
+| sparsity 패턴 | ReLU 뒤 어떤 neuron이 켜지는지 맞춤 | 결정 영역 전달 |
+
+### Teacher 없이 또는 함께 배우기
+
+- **Self-distillation**: 학습한 모델을 teacher로 같은 구조의 student를 다시 학습한다(Born-again networks). 반복하면 정확도가 조금씩 오르는 경우가 있다. soft target이 regularization처럼 작용하기 때문이다([ml-basics 16](/learning-website/ml-basics/16-dropout-early-stopping-augmentation/#efficient-ml-연결)).
+- **Online distillation**: 미리 학습한 teacher 없이 여러 모델을 동시에 학습하면서 서로의 출력을 soft target으로 쓴다(deep mutual learning).
+- **작은 모델은 오히려 데이터 증강을 줄여야 할 때가 있다**: 아주 작은 모델은 overfitting보다 underfitting이 문제라서, 강한 augmentation이나 dropout이 해가 될 수 있다. NetAug는 반대로 학습 중에만 작은 모델을 더 큰 모델의 일부로 넣어 키워서 학습시키고, 추론 때는 작은 모델만 쓴다.
+
+## Worked example
+
+### 예제 1. Temperature 효과
+
+teacher logit $z_t = (4, 2, 1, -1)$.
+
+- $T = 1$: $e^{z} = (54.60, 7.39, 2.72, 0.37)$, 합 65.07 → $p = (0.839, 0.114, 0.042, 0.006)$
+- $T = 4$: $e^{z/4} = (2.718, 1.649, 1.284, 0.779)$, 합 6.430 → $p = (0.423, 0.256, 0.200, 0.121)$
+- $T = 20$: $p = (0.282, 0.255, 0.243, 0.220)$
+
+$T = 1$에서 4번째 class 정보(0.006)는 student loss에 거의 기여하지 못하지만, $T = 4$에서는 0.121로 드러난다.
+
+### 예제 2. KD gradient 한 번
+
+student logit $z_s = (2, 2, 0, 0)$, $T = 4$. $p_s^{(4)} = (0.311, 0.311, 0.189, 0.189)$.
+
+$$
+T(p_s - p_t) = 4 \times (0.311 - 0.423,\; 0.311 - 0.256,\; 0.189 - 0.200,\; 0.189 - 0.121) = (-0.446, 0.219, -0.044, 0.271)
+$$
+
+gradient descent는 logit을 gradient 반대로 움직이므로 1번 class(teacher가 가장 높게 본) logit은 올리고, 2번과 4번은 내린다. 2번 class는 teacher도 2등으로 봤지만 student가 1번과 똑같이(2.0) 보고 있어서 너무 높다는 신호다.
+
+### 예제 3. FitNets regressor 크기
+
+student 중간 feature가 64 channel, teacher가 256 channel이면 regressor로 1×1 conv 64 → 256을 쓴다. 파라미터 $64 \times 256 = 16{,}384$개. 학습 때만 쓰고 추론 때는 버린다.
+
+## 코드
+
+```python
+import numpy as np
+
+def softmax(Z, T=1.0):
+    Z = np.atleast_2d(Z) / T
+    E = np.exp(Z - Z.max(1, keepdims=True))
+    return E / E.sum(1, keepdims=True)
+
+# 1) temperature가 teacher 분포를 어떻게 펴는가
+z_t = np.array([4.0, 2.0, 1.0, -1.0])
+for T in (1, 4, 20):
+    print(f"T={T:2d}  teacher p = {np.round(softmax(z_t, T)[0], 3)}")
+
+# 2) KD loss = T^2 * KL(p_t^T || p_s^T) 의 gradient = T (p_s^T - p_t^T), finite difference로 확인
+def kd_loss(z_s, z_t, T):
+    pt, ps = softmax(z_t, T)[0], softmax(z_s, T)[0]
+    return T ** 2 * np.sum(pt * np.log(pt / ps))
+z_s = np.array([2.0, 2.0, 0.0, 0.0]); T = 4.0
+analytic = T * (softmax(z_s, T)[0] - softmax(z_t, T)[0])
+h = 1e-6
+numeric = np.array([(kd_loss(z_s + h * e, z_t, T) - kd_loss(z_s - h * e, z_t, T)) / (2 * h) for e in np.eye(4)])
+print("\nKD grad analytic", np.round(analytic, 4), " numeric", np.round(numeric, 4))
+
+# 3) 작은 student, 적은 label: label만 / + KD / + unlabeled 입력에 대한 KD
+def spiral(n, rng):
+    X, y = [], []
+    for c in range(3):
+        r = np.linspace(0.05, 1, n)
+        t = np.linspace(c * 4, (c + 1) * 4, n) + rng.normal(0, 0.2, n)
+        X.append(np.c_[r * np.sin(t), r * np.cos(t)]); y.append(np.full(n, c))
+    return np.vstack(X), np.concatenate(y)
+def init(sizes, rng):
+    return [[rng.normal(0, np.sqrt(2 / i), (o, i)), np.zeros(o)] for i, o in zip(sizes[:-1], sizes[1:])]
+def logits(p, X):
+    A = X
+    for i, (W, b) in enumerate(p):
+        Z = A @ W.T + b
+        A = np.maximum(Z, 0) if i < len(p) - 1 else Z
+    return Z
+def train(p, X, steps, y=None, teacher=None, T=4.0, alpha=0.5, lr=0.05):
+    """앞쪽 len(y)개는 label이 있고, 나머지는 teacher 출력만 있는 입력"""
+    p = [[W.copy(), b.copy()] for W, b in p]; v = [[np.zeros_like(W), np.zeros_like(b)] for W, b in p]
+    n = len(y); Y = np.eye(3)[y]
+    t_logits = logits(teacher, X) if teacher is not None else None
+    for _ in range(steps):
+        acts, A = [X], X
+        for i, (W, b) in enumerate(p):
+            Z = A @ W.T + b
+            if i < len(p) - 1: A = np.maximum(Z, 0); acts.append(A)
+        G = np.zeros_like(Z)
+        w_ce = alpha if teacher is not None else 1.0
+        G[:n] += w_ce * (softmax(Z[:n]) - Y)                          # hard-label CE
+        if teacher is not None:
+            G += (1 - alpha) * T * (softmax(Z, T) - softmax(t_logits, T))   # KD
+        G /= len(X)
+        for i in reversed(range(len(p))):
+            W, b = p[i]; gW, gb = G.T @ acts[i], G.sum(0)
+            if i > 0: G = (G @ W) * (acts[i] > 0)
+            v[i][0] = 0.9 * v[i][0] + gW; v[i][1] = 0.9 * v[i][1] + gb
+            W -= lr * v[i][0]; b -= lr * v[i][1]
+    return p
+acc = lambda p, X, y: (logits(p, X).argmax(1) == y).mean()
+
+rng = np.random.default_rng(0)
+X_big, y_big = spiral(300, rng); X_test, y_test = spiral(300, np.random.default_rng(1))
+teacher = train(init([2, 128, 128, 3], rng), X_big, 4000, y=y_big)        # 큰 teacher, 데이터 900개
+print(f"\nteacher (128x128, 900 labels) test acc = {acc(teacher, X_test, y_test):.3f}")
+
+res = []
+for seed in range(3):
+    r = np.random.default_rng(100 + seed)
+    Xs, ys = spiral(10, r)                                    # student는 label 30개뿐
+    Xu = r.uniform(-1, 1, (600, 2))                           # label 없는 입력 600개
+    s0 = init([2, 16, 16, 3], r)                              # 작은 student
+    res.append((acc(train(s0, Xs, 3000, y=ys), X_test, y_test),
+                acc(train(s0, Xs, 3000, y=ys, teacher=teacher), X_test, y_test),
+                acc(train(s0, np.vstack([Xs, Xu]), 3000, y=ys, teacher=teacher), X_test, y_test)))
+res = np.array(res)
+print("student 16x16, 30 labels (3 seeds)")
+for name, col in [("labels only", 0), ("+ KD on the 30 inputs", 1), ("+ KD on 600 unlabeled inputs", 2)]:
+    print(f"  {name:30s} mean {res[:, col].mean():.3f}  per seed {np.round(res[:, col], 3).tolist()}")
+```
+
+```text
+T= 1  teacher p = [0.839 0.114 0.042 0.006]
+T= 4  teacher p = [0.423 0.256 0.2   0.121]
+T=20  teacher p = [0.282 0.255 0.243 0.22 ]
+
+KD grad analytic [-0.4461  0.2192 -0.0437  0.2706]  numeric [-0.4461  0.2192 -0.0437  0.2706]
+
+teacher (128x128, 900 labels) test acc = 0.994
+student 16x16, 30 labels (3 seeds)
+  labels only                    mean 0.980  per seed [0.996, 0.988, 0.957]
+  + KD on the 30 inputs          mean 0.990  per seed [0.992, 0.993, 0.986]
+  + KD on 600 unlabeled inputs   mean 0.995  per seed [0.996, 0.994, 0.994]
+```
+
+볼 포인트:
+- 유도한 gradient $T(p_s - p_t)$가 $T^2 \cdot \text{KL}$을 직접 미분한 값과 일치한다.
+- **Distillation 실험**: label이 30개뿐인 작은 student(16 × 16)를 label로만 학습하면 seed에 따라 95.7~99.6%로 들쑥날쑥하다(평균 98.0%). 같은 30개 입력에 teacher의 soft target을 더하면 평균 99.0%로 오르고 seed 간 편차도 준다. label 없는 입력 600개에 대해 teacher 출력까지 쓰면 99.5%로 teacher(99.4%)와 같은 수준이 된다. teacher가 label을 대신 만들어 주는 transfer set의 효과다.
+- seed 0처럼 label만으로 이미 잘 되는 경우는 KD가 조금 낮을 수도 있다. KD의 이득은 평균과 안정성에서 나타난다.
+
+## 흔한 오해
+
+<Aside type="caution" title="Teacher가 클수록 student가 더 좋아진다?">
+teacher와 student의 크기 차이가 너무 크면 student가 teacher의 분포를 흉내 낼 능력이 없어서 오히려 효과가 줄어든다(capacity gap). 중간 크기의 teacher assistant를 거치거나, 적당한 크기의 teacher를 쓰는 편이 나은 경우가 많다.
+</Aside>
+
+<Aside type="caution" title="KD loss에 T²를 곱하는 건 관례일 뿐이다?">
+soft target 항의 gradient는 $T$가 커질수록 약 $1/T^2$로 줄어든다. $T^2$를 곱하지 않으면 $T$를 바꿀 때마다 hard label 항과의 상대 비중이 크게 변해서 $\alpha$를 다시 튜닝해야 한다. 유도에서 나오는 보정이다.
+</Aside>
+
+<Aside type="caution" title="Distillation에는 label이 있는 데이터가 필요하다?">
+soft target 항은 teacher 출력만 있으면 되므로 unlabeled 입력으로도 학습할 수 있다. 코드의 세 번째 실험처럼 label 없는 입력을 transfer set으로 쓰면 효과가 크다. LLM distillation에서 teacher가 생성한 텍스트로 student를 학습하는 것도 같은 원리다.
+</Aside>
+
+## Efficient ML 연결
+
+- **OFA(08번 레슨(#once-for-all-ofa))**: progressive shrinking에서 큰 subnet이 teacher, 작은 subnet이 student다. supernet 안에서 KD가 계속 일어난다.
+- **QAT(06번 레슨(#qat와-straight-through-estimator))**: 양자화된 모델을 학습할 때 원래 FP 모델을 teacher로 쓰면 정확도 회복이 빠르다. 저비트 LLM QAT에서 흔한 조합이다.
+- **LLM**: 작은 LLM을 큰 LLM의 출력 분포(logit) 또는 생성 텍스트로 학습한다. vocab이 수만~수십만이라 logit 전체를 저장하기 어려워 top-k logit만 쓰거나, student가 생성한 문장에 대해 teacher 분포를 맞추는 on-policy distillation을 쓰기도 한다. pruning으로 잘라 낸 LLM을 distillation으로 회복하는 것이 08번 레슨에서 말한 Minitron 계열의 방식이다.
+
+## 체크 퀴즈
+
+<Quiz
+  q="logit (2, 0)에 temperature T = 2를 적용한 softmax에서 첫 번째 class의 확률은?"
+  options={['0.881', '0.731', '0.5', '0.622']}
+  answer={1}
+  explain="z / T = (1, 0), e / (e + 1) = 0.731. 0.881은 T = 1, 0.622는 T = 4일 때 값이다. T를 올리면 순서는 그대로이고 확률 차이만 줄어든다."
+/>
+
+<Quiz
+  q="KD loss에서 KL divergence 항에 T²를 곱하는 이유는?"
+  options={['KL divergence가 음수가 되지 않게 하려고', 'teacher 확률을 정규화하려고', 'soft target 항의 gradient가 T가 커질수록 약 1 / T²로 작아지는 것을 보정해 hard label 항과의 비율을 유지하려고', '학습률을 T배로 키우려고']}
+  answer={2}
+  explain="temperature softmax의 미분에서 1 / T가 나오고, 큰 T에서는 두 분포의 차이도 약 1 / T로 줄어서 gradient가 약 1 / T²배가 된다. T²를 곱하면 T를 바꿔도 α로 정한 두 항의 비중이 유지된다. KL은 원래 0 이상이다."
+/>
+
+<Quiz
+  q="student 중간 feature가 64 channel, teacher 중간 feature가 256 channel일 때 FitNets식 1 × 1 conv regressor(student → teacher)의 파라미터 수는? (bias 무시)"
+  options={['147,456', '256', '4,096', '16,384']}
+  answer={3}
+  explain="1 × 1 conv 64 → 256은 64 × 256 = 16,384. 147,456은 3 × 3 kernel로 계산한 값, 4,096은 64 × 64다. regressor는 학습 때만 쓰고 배포하는 student에는 들어가지 않는다."
+/>
+
+<Quiz
+  q="T = 2에서 student 분포가 (0.5, 0.3, 0.2), teacher 분포가 (0.6, 0.3, 0.1)일 때 KD 항(T² × KL)의 student logit gradient는?"
+  options={['(-0.2, 0, 0.2)', '(-0.1, 0, 0.1)', '(-0.4, 0, 0.4)', '(0.2, 0, -0.2)']}
+  answer={0}
+  explain="gradient = T (p_s - p_t) = 2 × (-0.1, 0, 0.1) = (-0.2, 0, 0.2). (-0.1, 0, 0.1)은 T를 곱하지 않은 값, (-0.4, 0, 0.4)는 T²를 곱한 값, 부호가 반대인 것은 p_t - p_s로 쓴 실수다. 첫 class logit은 올라가고 세 번째는 내려간다."
+/>
+
+## 서술형
+
+### 문제. 높은 temperature의 극한
+
+teacher logit $z_t = (4, 2, 1, -1)$, student logit $z_s = (2, 2, 0, 0)$, class 수 $K = 4$.
+
+(a) KD 항 $T^2 \cdot \text{KL}(p_t^{(T)} \Vert p_s^{(T)})$의 student logit gradient가 $T(p_s^{(T)} - p_t^{(T)})$임을 유도하라.
+
+(b) 평균이 0인 logit에서 $T \gg \lvert z \rvert$일 때 이 gradient가 $(z_s - z_t)/K$에 가까워짐을 보여라. 평균을 빼는 것이 왜 괜찮은지도 설명하라.
+
+(c) 위 숫자로 근사 gradient $(z_s - z_t)/K$(평균을 뺀 logit으로)를 구하고, 정확한 gradient($T = 4$: $(-0.446, 0.219, -0.044, 0.271)$, $T = 20$: $(-0.393, 0.144, -0.107, 0.356)$)와 비교하라.
+
+(d) 이 결과로 볼 때 $T$를 작게 둘 때와 크게 둘 때 student가 무엇을 배우는지 설명하라.
+
+<details>
+<summary>풀이 보기</summary>
+
+**(a)** $T^2 \text{KL} = T^2\sum_j p_{t,j}\log p_{t,j} - T^2\sum_j p_{t,j}\log p_{s,j}$. 첫 항은 student와 무관. $\log p_{s,j} = z_j / T - \log\sum_k e^{z_k/T}$이므로
+
+$$
+\frac{\partial}{\partial z_i}\left(-\sum_j p_{t,j}\log p_{s,j}\right) = -\frac{p_{t,i}}{T} + \frac{1}{T}\sum_j p_{t,j}\, p_{s,i} = \frac{1}{T}(p_{s,i} - p_{t,i})
+$$
+
+($\sum_j p_{t,j} = 1$, $\partial \log\sum_k e^{z_k/T} / \partial z_i = p_{s,i}/T$.) $T^2$를 곱하면 $T(p_{s,i} - p_{t,i})$.
+
+**(b)** softmax는 모든 logit에 같은 상수를 더해도 출력이 같으므로 평균을 빼도 $p$가 변하지 않는다. 평균 0이면 $e^{z_i/T} \approx 1 + z_i/T$, $\sum_j e^{z_j/T} \approx K + \frac{1}{T}\sum_j z_j = K$. 그래서 $p_i \approx \frac{1}{K}(1 + z_i/T)$, $T(p_{s,i} - p_{t,i}) \approx \frac{z_{s,i} - z_{t,i}}{K}$.
+
+**(c)** $z_t$ 평균 1.5 → $(2.5, 0.5, -0.5, -2.5)$. $z_s$ 평균 1 → $(1, 1, -1, -1)$. 차이 $(-1.5, 0.5, -0.5, 1.5)$, $/4$ → $(-0.375, 0.125, -0.125, 0.375)$.
+
+$T = 4$의 정확한 값 $(-0.446, 0.219, -0.044, 0.271)$은 꽤 다르고, $T = 20$의 $(-0.393, 0.144, -0.107, 0.356)$은 근사에 가깝다. $T$가 logit 크기(최대 2.5)보다 충분히 커야 근사가 맞는다.
+
+**(d)** $T$가 작으면 softmax가 큰 logit 쪽에 치우쳐서 gradient가 주로 teacher가 높게 본 몇 class에서 나온다. 정답과 그 근처를 맞추는 데 집중한다. $T$가 크면 모든 logit의 차이를 고르게(MSE처럼) 맞추므로, 오답 class들 사이의 상대적 크기(dark knowledge)까지 배운다. 다만 teacher의 아주 작은 logit에는 noise도 섞여 있어서 $T$를 너무 키우면 그 noise까지 따라 한다. 그래서 보통 중간 값(2~8)을 쓴다.
+
+</details>
+
+## 더 읽을거리
+
+- [MIT 6.5940 Fall 2026 코스 페이지](https://hanlab.mit.edu/courses/2026-fall-65940)
+- [Distilling the Knowledge in a Neural Network (Hinton et al., 2015)](https://arxiv.org/abs/1503.02531)
+- [FitNets: Hints for Thin Deep Nets (Romero et al., 2015)](https://arxiv.org/abs/1412.6550)
+- [Paying More Attention to Attention (Zagoruyko & Komodakis, 2017)](https://arxiv.org/abs/1612.03928)
+- [Relational Knowledge Distillation (Park et al., 2019)](https://arxiv.org/abs/1904.05068)
+- [Born Again Neural Networks (Furlanello et al., 2018)](https://arxiv.org/abs/1805.04770)
+- [Deep Mutual Learning (Zhang et al., 2018)](https://arxiv.org/abs/1706.00384)
+- [Network Augmentation for Tiny Deep Learning (Cai et al., 2022)](https://arxiv.org/abs/2110.08890)
