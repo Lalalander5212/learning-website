@@ -1,0 +1,350 @@
+---
+title: "Lec 10. MCUNet: TinyML on Microcontrollers"
+description: "MIT 6.5940 Fall 2026 Lecture 10. SRAM 수백 KB, flash 1~2 MB인 마이크로컨트롤러에서 신경망을 돌리는 제약을 계산하고, TinyNAS(search space 고르기)와 patch-based inference(peak memory 줄이기)를 유도하기"
+track: efficientml
+module: inference
+est: 40min
+prereq: [efficientml/08-nas-part2, efficientml/02-basics-of-deep-learning]
+sidebar:
+  order: 10
+---
+import Quiz from '../../../components/Quiz.astro';
+import YouTube from '../../../components/YouTube.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<YouTube id="vyd1bFxPjL8" title="EfficientML.ai Lecture 10 - MCUNet: TinyML on Microcontrollers (MIT 6.5940 Fall 2026)" />
+
+<Aside type="note" title="이 레슨 쓰는 법">
+영상을 보고 아래 노트로 정리한 뒤 문제를 푼다. 노트는 강의를 옮겨 적은 것이 아니라 강의가 다루는 주제를 이 사이트의 다른 레슨과 이어서 다시 유도한 것이다. 슬라이드는 [코스 페이지](https://hanlab.mit.edu/courses/2026-fall-65940)에 있다.
+</Aside>
+
+## 왜 필요한가
+
+마이크로컨트롤러(MCU)는 센서, 가전, 웨어러블에 수십억 개가 들어가 있고, 값싸고 전력이 아주 작다. 여기서 신경망을 돌리면 데이터를 클라우드로 보내지 않아도 되므로 지연, 전력, 개인정보 문제가 줄어든다. 문제는 메모리다. 흔한 MCU는 **SRAM 수백 KB, flash 1~2 MB**인데, 휴대폰용으로 작게 만든 MobileNetV2도 weight만 INT8로 3.4 MB다(01번 레슨(#예제-2-어디에-들어가나)). 게다가 01번 레슨 서술형과 02번 레슨 서술형에서 봤듯 weight보다 **activation의 peak memory**가 먼저 SRAM을 넘는다. 이 레슨은 이 제약을 수식으로 쓰고, 모델(TinyNAS)과 실행 방식(patch-based inference)을 같이 바꿔 맞추는 MCUNet의 방법을 본다.
+
+## 직관: 책상과 서랍
+
+```text
+ Flash (1~2 MB, 읽기 전용에 가까움)    SRAM (256~512 KB, 읽고 쓰기)
+ ┌─────────────────────────────┐      ┌──────────────────────┐
+ │ weight (INT8)               │      │ 지금 계산 중인 layer의 │
+ │ 프로그램 코드                │ ───► │ 입력 activation        │
+ │                             │      │ 출력 activation        │
+ └─────────────────────────────┘      └──────────────────────┘
+   서랍: 크지만 꺼내 쓰기만 함            책상: 작고, 동시에 펼쳐 놓을 수 있는 만큼만
+
+ layer-by-layer:  한 layer의 입력 전체 + 출력 전체를 책상에 펼침 → 큰 layer에서 책상이 넘침
+ patch-based:     출력을 조각내서, 조각 하나를 끝까지 계산하는 데 필요한 만큼만 펼침
+```
+
+weight는 flash에서 읽기만 하면 되지만 activation은 계산하면서 써야 하므로 SRAM에 있어야 한다. 그래서 **모델 크기는 flash**, **peak activation은 SRAM**이 제약이다.
+
+## 정식 설명
+
+### 용어
+
+**Microcontroller (MCU, 마이크로컨트롤러)**: CPU, 작은 SRAM, flash를 한 칩에 넣은 저전력 컴퓨터. OS가 없거나 아주 작고, DRAM이 없다.
+*A small, low-power computer on a single chip with on-chip SRAM and flash but no DRAM.*
+
+**SRAM**: 칩 안의 읽기/쓰기 메모리. 빠르지만 작다. MCU에서는 activation과 임시 버퍼가 여기에 있어야 한다.
+
+**Flash**: 칩 안의 비휘발성 메모리. 쓰기가 느리고 횟수 제한이 있어서 weight와 코드를 저장하는 데 쓴다.
+
+**Peak memory (최대 메모리)**: 추론 중 어느 순간 동시에 SRAM에 있어야 하는 데이터의 최댓값.
+
+**Receptive field (수용 영역)**: 출력의 한 영역을 계산하는 데 필요한 입력 영역.
+*The region of the input that influences a given output region.*
+
+**Patch-based inference (패치 기반 추론)**: feature map을 공간 조각으로 나눠 조각마다 여러 layer를 이어서 계산하는 실행 방식.
+
+**TinyNAS**: MCU의 메모리 제약에 맞게 search space를 먼저 고르고, 그 안에서 구조를 찾는 2단계 NAS.
+
+### 두 개의 메모리 제약
+
+INT8(원소당 1 byte)로 계산할 때
+
+$$
+\underbrace{\sum_{\ell}\text{params}_\ell}_{\text{model size}} \le \text{Flash}, \qquad
+\underbrace{\max_{\ell}\left(\lvert A_{\ell}^{\text{in}} \rvert + \lvert A_{\ell}^{\text{out}} \rvert + \text{살아 있는 다른 버퍼}\right)}_{\text{peak memory}} \le \text{SRAM}
+$$
+
+"살아 있는 다른 버퍼"는 residual 연결처럼 나중에 다시 쓸 activation이다(02번 레슨(#문제-inverted-residual-block의-peak-memory)). CNN은 앞쪽 layer가 해상도가 높아 activation이 크고 파라미터는 작으며, 뒤쪽은 반대다. 그래서 **flash는 뒤쪽 layer가, SRAM은 앞쪽 layer가** 정한다. 한쪽만 줄여서는 안 된다.
+
+### TinyNAS: search space부터 고르기
+
+07번 레슨(#search-space-자체를-고르기-tinynas의-아이디어)에서 아이디어를 봤다. 구체적으로:
+
+1. 후보 search space를 width multiplier $w$와 입력 해상도 $r$의 조합으로 만든다(예: $w \in \{0.3, 0.4, \dots, 1.0\}$, $r \in \{48, 64, \dots, 224\}$).
+2. 각 space에서 구조를 무작위로 많이 뽑아 SRAM, flash 제약을 만족하는 것만 남긴다.
+3. 남은 구조들의 **FLOPs 분포**를 본다. 같은 메모리 제약 안에서 FLOPs가 높은 구조가 많은 space가 정확도도 높을 가능성이 크다(연산을 더 쓸 수 있으므로).
+4. 그 space를 골라 supernet을 학습하고(08번 레슨(#once-for-all-ofa)), 제약 안에서 진화 탐색으로 구조를 찾는다.
+
+학습 없이 분포만 보므로 search space 선택이 싸다. 해상도가 너무 높으면 activation이 커서 제약을 만족하는 구조가 작아지고, 너무 낮으면 입력 정보가 부족하다. 그 사이 균형을 자동으로 찾는 것이다.
+
+### Patch-based inference (MCUNetV2)
+
+layer-by-layer 실행은 layer마다 입력과 출력 **전체**를 SRAM에 둬야 한다. 대신 앞쪽 몇 layer(메모리가 큰 구간)를 묶고, 그 구간의 최종 출력을 $p \times p$ 조각으로 나눠 **조각 하나씩 구간 끝까지** 계산한다.
+
+**필요한 입력 영역 계산.** 출력 조각 한 변이 $n$이면, kernel $k$, stride $s$인 conv 하나를 거꾸로 거슬러 올라갈 때 필요한 입력 한 변은
+
+$$
+n_{\text{in}} = (n - 1) \cdot s + k
+$$
+
+(출력 $n$개의 시작 위치 간격이 $s$라서 마지막 시작 위치가 $(n-1)s$, 거기서 kernel이 $k$칸을 덮는다.) 구간의 layer를 뒤에서부터 이 식으로 거슬러 올라가면 조각마다 필요한 영역이 나온다.
+
+**메모리**: 조각 하나를 계산하는 동안 필요한 것은 그 조각의 layer별 입력과 출력, 그리고 구간 전체의 입력(조각마다 다른 부분을 읽음)과 구간 전체의 출력 버퍼(조각 결과를 모음)다.
+
+**대가**: 이웃한 조각의 receptive field가 겹친다(halo). 겹친 부분은 두 번 계산하므로 MAC이 늘어난다. 조각을 잘게 나눌수록 메모리는 줄지만 겹침 비율이 커진다. MCUNetV2는 이 겹침을 줄이려고 앞쪽 구간의 receptive field를 작게 하고 뒤쪽을 키우도록 구조를 조정한다(receptive field redistribution).
+
+## Worked example
+
+### 예제 1. Layer-by-layer peak
+
+입력 $128 \times 128 \times 3$, INT8.
+
+| layer | 입력 | 출력 | 입력 + 출력 |
+|---|---|---|---|
+| L1 3×3 s1, 3 → 16 | 49,152 | $128^2 \times 16 = 262{,}144$ | 311,296 |
+| L2 3×3 s2, 16 → 32 | 262,144 | $64^2 \times 32 = 131{,}072$ | **393,216** |
+| L3 3×3 s2, 32 → 64 | 131,072 | $32^2 \times 64 = 65{,}536$ | 196,608 |
+
+peak 393,216 B = 384 KB. SRAM 256 KB MCU에서는 실행이 안 된다. 세 layer의 weight는 $16 \cdot 3 \cdot 9 + 32 \cdot 16 \cdot 9 + 64 \cdot 32 \cdot 9 = 23{,}472$ B로 23 KB뿐이다.
+
+### 예제 2. 2×2 patch로 나누기
+
+최종 출력 $32 \times 32$를 2×2로 나누면 조각 한 변 16.
+
+1. L3 (s2, k3): 필요한 입력 $(16 - 1) \times 2 + 3 = 33$
+2. L2 (s2, k3): $(33 - 1) \times 2 + 3 = 67$
+3. L1 (s1, k3): $(67 - 1) \times 1 + 3 = 69$
+
+조각 하나 계산 중 layer별 메모리:
+
+- L1: 입력 $69^2 \times 3 = 14{,}283$ + 출력 $67^2 \times 16 = 71{,}824$ = 86,107
+- L2: $71{,}824$ + $33^2 \times 32 = 34{,}848$ = 106,672
+- L3: 입력 34,848 (출력은 전체 출력 버퍼에 바로 씀)
+
+여기에 전체 입력 49,152와 전체 출력 버퍼 65,536을 더하면 peak $= 49{,}152 + 65{,}536 + 106{,}672 = 221{,}360$ B ≈ 216 KB. 256 KB에 들어간다.
+
+MAC은 겹침 때문에 약 4% 늘어난다(코드 출력). 4×4로 나누면 140 KB까지 줄지만 MAC이 8.5% 는다.
+
+## 코드
+
+```python
+import numpy as np
+
+# 1) Layer-by-layer 실행의 peak SRAM (INT8, 1 byte/원소): 각 layer의 입력 + 출력
+layers = [  # (이름, c_in, c_out, kernel, stride)
+    ("L1 conv3x3 s1", 3, 16, 3, 1),
+    ("L2 conv3x3 s2", 16, 32, 3, 2),
+    ("L3 conv3x3 s2", 32, 64, 3, 2),
+]
+H = 128
+def per_layer(H):
+    out, h = [], H
+    for name, ci, co, k, s in layers:
+        ho = h // s
+        out.append((name, ci * h * h, co * ho * ho, co * ci * k * k * ho * ho, h, ho))
+        h = ho
+    return out
+print("layer-by-layer (input 128x128x3):")
+for name, a_in, a_out, macs, h, ho in per_layer(H):
+    print(f"  {name}: in {a_in:>7,} + out {a_out:>7,} = {a_in + a_out:>7,} B")
+peak = max(a + b for _, a, b, *_ in per_layer(H))
+print(f"  peak = {peak:,} B = {peak / 1024:.0f} KB")
+
+# 2) Patch-based: 마지막 출력을 p x p 조각으로 나눠 조각마다 끝까지 계산
+def patch_plan(H, p):
+    out_h = H
+    for *_, s in layers: out_h //= s
+    tile = out_h // p                      # 출력 조각 한 변
+    sizes = [tile]                         # 뒤에서부터 필요한 입력 영역(receptive field) 계산
+    for *_, k, s in reversed(layers):
+        sizes.append((sizes[-1] - 1) * s + k)
+    sizes = sizes[::-1]                    # [입력 영역, L1 출력 영역, L2 출력 영역, 최종 tile]
+    chans = [layers[0][1]] + [l[2] for l in layers]
+    act = [c * n * n for c, n in zip(chans, sizes)]
+    # 조각 계산 중 peak: layer마다 (입력 조각 + 출력 조각). 마지막 layer 출력은 전체 출력 버퍼에 바로 씀
+    step = [act[i] + (act[i + 1] if i + 1 < len(layers) else 0) for i in range(len(layers))]
+    full_in = chans[0] * H * H
+    full_out = chans[-1] * out_h * out_h
+    macs = sum(co * ci * k * k * (n - (k - 1) if s == 1 else (n - k) // s + 1) ** 2
+               for (_, ci, co, k, s), n in zip(layers, sizes[:-1]))
+    return sizes, step, full_in + full_out + max(step), macs * p * p
+base_macs = sum(x[3] for x in per_layer(H))
+for p in (2, 4):
+    sizes, step, total, macs = patch_plan(H, p)
+    print(f"\npatch {p}x{p}: receptive regions {sizes}")
+    print(f"  per-patch layer memory {step}, peak incl. full input+output buffers = {total:,} B = {total / 1024:.0f} KB")
+    print(f"  MACs overhead from overlapping halos = {macs / base_macs:.3f}x")
+
+# 3) TinyNAS식 search space 고르기 (장난감 backbone): width w, resolution r 조합마다
+#    무작위 구조를 뽑아 SRAM 제약을 만족하는 것들의 FLOPs 분포를 본다
+rng = np.random.default_rng(0)
+SRAM = 256 * 1024
+def sample_arch(w, r):
+    chans = [int(round(c * w)) for c in (32, 16, 24, 40, 80, 160)]
+    expand = rng.choice([3, 4, 6], size=5)
+    h, peak, flops = r // 2, 0, 3 * chans[0] * 9 * (r // 2) ** 2
+    peak = 3 * r * r + chans[0] * h * h
+    for i in range(5):
+        mid = chans[i] * expand[i]
+        h2 = h // 2 if i in (1, 2, 3) else h
+        peak = max(peak, chans[i] * h * h + mid * h * h, mid * h * h + mid * h2 * h2)
+        flops += chans[i] * mid * h * h + mid * 9 * h2 * h2 + mid * chans[i + 1] * h2 * h2
+        h = h2
+    return peak, flops
+print("\n  w    r  | feasible | mean MFLOPs of feasible")
+for w in (0.3, 0.5, 0.7):
+    for r in (96, 128, 160):
+        s = [sample_arch(w, r) for _ in range(500)]
+        ok = [f for pk, f in s if pk <= SRAM]
+        mean = f"{np.mean(ok) / 1e6:8.1f}" if ok else "     n/a"
+        print(f" {w:.1f}  {r:3d}  |  {len(ok) / len(s):5.0%}   | {mean}")
+```
+
+```text
+layer-by-layer (input 128x128x3):
+  L1 conv3x3 s1: in  49,152 + out 262,144 = 311,296 B
+  L2 conv3x3 s2: in 262,144 + out 131,072 = 393,216 B
+  L3 conv3x3 s2: in 131,072 + out  65,536 = 196,608 B
+  peak = 393,216 B = 384 KB
+
+patch 2x2: receptive regions [69, 67, 33, 16]
+  per-patch layer memory [86107, 106672, 34848], peak incl. full input+output buffers = 221,360 B = 216 KB
+  MACs overhead from overlapping halos = 1.042x
+
+patch 4x4: receptive regions [37, 35, 17, 8]
+  per-patch layer memory [23707, 28848, 9248], peak incl. full input+output buffers = 143,536 B = 140 KB
+  MACs overhead from overlapping halos = 1.085x
+
+  w    r  | feasible | mean MFLOPs of feasible
+ 0.3   96  |    62%   |      3.7
+ 0.3  128  |    36%   |      6.1
+ 0.3  160  |     0%   |      n/a
+ 0.5   96  |    33%   |      7.5
+ 0.5  128  |     0%   |      n/a
+ 0.5  160  |     0%   |      n/a
+ 0.7   96  |     0%   |      n/a
+ 0.7  128  |     0%   |      n/a
+ 0.7  160  |     0%   |      n/a
+```
+
+볼 포인트:
+- layer-by-layer peak 384 KB가 patch 2×2로 216 KB, 4×4로 140 KB가 된다. 대가는 MAC 1.04배, 1.085배다.
+- 4×4에서 조각별 메모리(29 KB 이하)보다 고정 버퍼(전체 입력 48 KB + 전체 출력 64 KB)가 더 커졌다. 더 줄이려면 카메라에서 입력을 조각 단위로 받거나, 구간을 더 뒤까지 늘려 출력 버퍼를 작게 해야 한다.
+- **TinyNAS 표는 장난감 backbone이다**(MobileNetV2 비슷한 모양을 간단한 식으로 흉내 냄). 해상도나 width가 크면 SRAM 제약을 만족하는 구조가 0%다. 만족하는 space 중에서 고르면 $w = 0.5, r = 96$이 평균 FLOPs가 가장 높다(7.5M). width를 조금 키우고 해상도를 낮추는 쪽이 같은 메모리에서 연산을 더 쓴다는 뜻이다. 실제 TinyNAS는 이 분포를 실제 search space에서 보고 고른다.
+
+## 흔한 오해
+
+<Aside type="caution" title="모델 크기(파라미터)를 줄이면 MCU에 들어간다?">
+파라미터는 flash 제약일 뿐이다. 예제 1처럼 weight는 23 KB인데 activation peak가 384 KB라 SRAM에서 막힌다. 앞쪽 layer의 해상도와 channel을 같이 봐야 한다.
+</Aside>
+
+<Aside type="caution" title="Patch-based inference는 공짜로 메모리를 줄인다?">
+조각의 receptive field가 겹치는 부분은 다시 계산하므로 MAC이 늘어난다. 조각을 잘게 나눌수록 늘어나는 비율이 커진다. 그래서 메모리가 큰 앞쪽 구간에만 쓰고, 뒤쪽은 layer-by-layer로 실행한다.
+</Aside>
+
+<Aside type="caution" title="MCU에서도 큰 모델을 pruning/quantization하면 된다?">
+압축만으로는 activation peak가 거의 안 줄고(pruning은 weight만 줄인다), 이미 INT8이라 bit 수로 줄일 여지도 작다. 구조(해상도, width, 블록 배치)를 메모리 제약에 맞게 처음부터 고르고, 실행 방식(patch, in-place)까지 같이 설계해야 한다. MCUNet이 모델(TinyNAS)과 엔진(TinyEngine, Lec 11)을 같이 설계하는 이유다.
+</Aside>
+
+## Efficient ML 연결
+
+- **Lec 11 (TinyEngine)**: 같은 모델이라도 실행 엔진이 메모리와 속도를 좌우한다. in-place depthwise conv, loop 최적화, im2col 없는 kernel, 코드 생성으로 interpreter 오버헤드를 없애는 방법을 다룬다. 02번 레슨(#문제-inverted-residual-block의-peak-memory) 서술형의 in-place 아이디어가 거기서 구현된다.
+- **On-device training (MCUNetV3 / TinyTL)**: MCU에서 학습까지 하려면 backward용 activation 저장이 문제다. bias만 학습하거나(TinyTL, [ml-basics 10](/learning-website/ml-basics/10-computational-graph-chain-rule/#efficient-ml-연결)), 일부 layer만 골라 업데이트하는 sparse update로 메모리를 맞춘다.
+- **Edge LLM**: MCU에서 LLM은 아직 어렵지만, 같은 논리(weight는 큰 저장소에서 스트리밍, activation과 KV cache는 빠른 메모리에)가 휴대폰과 노트북 LLM 실행에도 그대로 나온다.
+
+## 체크 퀴즈
+
+<Quiz
+  q="MCU에서 INT8 CNN을 실행할 때 weight와 activation은 보통 각각 어디에 두나?"
+  options={['weight는 SRAM, activation은 flash', 'weight는 flash, activation은 SRAM', '둘 다 flash', '둘 다 DRAM']}
+  answer={1}
+  explain="weight는 추론 중 읽기만 하므로 크고 느린 비휘발성 flash에 두고, activation은 계산하면서 써야 하므로 SRAM에 둔다. flash는 쓰기가 느리고 횟수 제한이 있어서 activation에 쓸 수 없다. MCU에는 보통 DRAM이 없다."
+/>
+
+<Quiz
+  q="입력 96 × 96 × 3(INT8)에 3 × 3 stride 2 conv(3 → 32)를 layer-by-layer로 실행할 때 필요한 SRAM(입력 + 출력)은?"
+  options={['73,728 B', '27,648 B', '101,376 B', '322,560 B']}
+  answer={2}
+  explain="출력은 48 × 48 × 32 = 73,728, 입력 27,648, 합 101,376 B. 73,728은 출력만, 27,648은 입력만 센 값이다. 322,560은 stride를 무시하고 출력을 96 × 96 × 32로 계산한 값이다."
+/>
+
+<Quiz
+  q="conv 두 개를 순서대로 거친다: 먼저 3 × 3 stride 2, 그다음 3 × 3 stride 1. 최종 출력의 8 × 8 조각을 계산하려면 입력의 몇 × 몇 영역이 필요한가?"
+  options={['12 × 12', '19 × 19', '17 × 17', '21 × 21']}
+  answer={3}
+  explain="뒤에서부터 n_in = (n - 1) s + k. stride 1 conv: (8 - 1) × 1 + 3 = 10. stride 2 conv: (10 - 1) × 2 + 3 = 21. 12 × 12는 두 conv를 모두 stride 1로 본 값, 17 × 17은 8 × 2 + 1처럼 kernel 크기를 무시한 근사다."
+/>
+
+<Quiz
+  q="TinyNAS가 여러 search space(width, 해상도 조합) 중 하나를 고를 때, 메모리 제약을 만족하는 구조들의 FLOPs가 높은 space를 고르는 이유는?"
+  options={['같은 메모리 제약 안에서 연산을 더 많이 쓸 수 있는 space의 모델이 정확도도 높을 가능성이 크다고 보기 때문', 'FLOPs가 높으면 MCU에서 latency가 짧아서', 'FLOPs가 높은 모델이 flash를 덜 써서', '학습을 하지 않으면 정확도를 알 수 없으므로 FLOPs가 곧 정확도이기 때문']}
+  answer={0}
+  explain="학습 없이 search space를 비교하기 위한 근사다. 제약을 만족하면서 용량(연산)이 큰 모델이 많이 나오는 space가 좋은 space일 가능성이 크다. FLOPs가 높으면 latency는 오히려 길어질 수 있고, FLOPs가 정확도와 같다는 것은 아니다. 고른 space 안에서는 실제로 학습하고 평가한다."
+/>
+
+## 서술형
+
+### 문제. Patch-based inference 설계
+
+입력 $96 \times 96 \times 3$, INT8. 앞쪽 구간이 다음 세 layer다(padding은 출력 크기가 아래와 같도록 들어 있다고 본다).
+
+| layer | 구성 | 출력 |
+|---|---|---|
+| A | 3×3 s2, 3 → 16 | $48 \times 48 \times 16$ |
+| B | 3×3 s1, 16 → 48 | $48 \times 48 \times 48$ |
+| C | 3×3 s2, 48 → 32 | $24 \times 24 \times 32$ |
+
+(a) layer-by-layer 실행의 layer별 SRAM(입력 + 출력)과 peak를 구하라.
+
+(b) C의 출력을 2×2로 나눈다(조각 한 변 12). 조각 하나를 계산하는 데 필요한 B 출력, A 출력, 입력 영역의 한 변을 구하라.
+
+(c) 조각 계산 중 layer별 메모리를 구하고, 전체 입력과 전체 출력 버퍼를 더한 peak를 구하라. (a)와 비교하라.
+
+(d) 겹침 때문에 늘어나는 MAC 비율을 구하라. layer별 MAC은 A: 995,328, B: 15,925,248, C: 7,962,624다.
+
+<details>
+<summary>풀이 보기</summary>
+
+**(a)**
+
+- A: $27{,}648 + 48^2 \cdot 16 = 27{,}648 + 36{,}864 = 64{,}512$
+- B: $36{,}864 + 48^2 \cdot 48 = 36{,}864 + 110{,}592 = 147{,}456$
+- C: $110{,}592 + 24^2 \cdot 32 = 110{,}592 + 18{,}432 = 129{,}024$
+
+peak = 147,456 B (144 KB), layer B.
+
+**(b)** 뒤에서부터 $n_{\text{in}} = (n - 1)s + k$.
+
+- C (s2): $(12 - 1) \times 2 + 3 = 25$ → B 출력 25 × 25
+- B (s1): $(25 - 1) \times 1 + 3 = 27$ → A 출력 27 × 27
+- A (s2): $(27 - 1) \times 2 + 3 = 55$ → 입력 55 × 55
+
+**(c)**
+
+- A: 입력 $55^2 \cdot 3 = 9{,}075$ + 출력 $27^2 \cdot 16 = 11{,}664$ = 20,739
+- B: $11{,}664 + 25^2 \cdot 48 = 11{,}664 + 30{,}000 = 41{,}664$
+- C: 입력 30,000 (출력은 전체 출력 버퍼에 씀)
+
+고정 버퍼: 전체 입력 27,648 + 전체 출력 18,432 = 46,080. peak $= 46{,}080 + 41{,}664 = 87{,}744$ B (약 86 KB). layer-by-layer 144 KB에서 약 40% 줄었다.
+
+**(d)** 조각 4개가 계산하는 출력 위치 수를 전체와 비교한다.
+
+- A: 조각마다 27 × 27, 4개면 $4 \times 729 = 2{,}916$, 전체는 $48^2 = 2{,}304$ → 1.266배
+- B: $4 \times 25^2 = 2{,}500$ vs $2{,}304$ → 1.085배
+- C: $4 \times 12^2 = 576$ = 전체 → 1.0배
+
+가중 평균: $(995{,}328 \times 1.266 + 15{,}925{,}248 \times 1.085 + 7{,}962{,}624) / 24{,}883{,}200 = 26{,}502{,}336 / 24{,}883{,}200 \approx 1.065$. MAC이 약 6.5% 늘어난다. 겹침은 앞쪽 layer일수록 크지만, 이 예에서는 앞쪽 A의 MAC이 작아서 전체 증가는 작다.
+
+</details>
+
+## 더 읽을거리
+
+- [MIT 6.5940 Fall 2026 코스 페이지](https://hanlab.mit.edu/courses/2026-fall-65940)
+- [MCUNet: Tiny Deep Learning on IoT Devices (Lin et al., 2020)](https://arxiv.org/abs/2007.10319)
+- [MCUNetV2: Memory-Efficient Patch-based Inference for Tiny Deep Learning (Lin et al., 2021)](https://arxiv.org/abs/2110.15352)
+- [On-Device Training Under 256KB Memory (MCUNetV3, Lin et al., 2022)](https://arxiv.org/abs/2206.15472)
+- [Tiny Machine Learning: Progress and Futures (Lin et al., 2024)](https://arxiv.org/abs/2403.19076)
