@@ -1,0 +1,382 @@
+---
+title: "Lec 14. LLM Post Training"
+description: "MIT 6.5940 Fall 2026 Lecture 14. pretrained LLM을 쓸 수 있는 assistant로 만드는 SFT, RLHF(reward model, KL 정규화 RL), DPO를 유도하고, LoRA/QLoRA 같은 parameter-efficient fine-tuning의 파라미터 수와 학습 메모리를 계산하기"
+track: efficientml
+module: genai
+est: 40min
+prereq: [efficientml/13-llm-quantization, ml-basics/08-adam-adamw]
+sidebar:
+  order: 14
+---
+import Quiz from '../../../components/Quiz.astro';
+import YouTube from '../../../components/YouTube.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<YouTube id="hd2vvVN4EO8" title="EfficientML.ai Lecture 14 - LLM Post Training (MIT 6.5940 Fall 2026)" />
+
+<Aside type="note" title="이 레슨 쓰는 법">
+영상을 보고 아래 노트로 정리한 뒤 문제를 푼다. 노트는 강의를 옮겨 적은 것이 아니라 강의가 다루는 주제를 이 사이트의 다른 레슨과 이어서 다시 유도한 것이다. 슬라이드는 [코스 페이지](https://hanlab.mit.edu/courses/2026-fall-65940)에 있다.
+</Aside>
+
+## 왜 필요한가
+
+pretraining만 끝난 LLM은 인터넷 문서의 다음 token을 잘 예측할 뿐이라, 질문을 하면 답 대신 비슷한 질문을 더 이어 쓰기도 한다. 지시를 따르고, 사람이 선호하는 답을 하고, 특정 도메인에 맞추려면 **post-training**이 필요하다. 문제는 비용이다. 7B 모델을 Adam으로 full fine-tuning하면 activation을 빼고도 약 108 GB가 필요하다. 이 레슨은 post-training의 목적 함수(SFT, RLHF, DPO)를 유도하고, LoRA, QLoRA가 이 메모리를 어떻게 한 GPU 크기로 줄이는지 계산한다.
+
+## 직관: 신입 사원 교육
+
+```text
+ pretraining   = 도서관 책을 전부 읽음         (지식은 많지만 일하는 법을 모름)
+ SFT           = 모범 답안을 보고 따라 쓰기     (형식과 지시 따르기를 배움)
+ RLHF / DPO    = 두 답안 중 상사가 고른 쪽 배우기 (무엇이 더 좋은 답인지 배움)
+
+ full fine-tuning: 사원의 뇌 전체를 다시 학습        → 비쌈
+ LoRA:             기존 지식은 고정, 작은 메모장(저랭크 보정)만 학습 → 쌈
+
+        x ──► W0 (고정, d×k) ─────────────┐
+        │                                (+) ──► h
+        └──► A (r×k) ──► B (d×r) ──×α/r ──┘     r ≪ d, k
+```
+
+## 정식 설명
+
+### 용어
+
+**Post-training (후학습)**: pretraining 뒤에 모델을 원하는 행동에 맞추는 학습 단계 전체. SFT, 선호 학습(RLHF, DPO), 도메인 적응을 포함한다.
+*All training after pretraining that aligns the model to desired behavior.*
+
+**Supervised fine-tuning (SFT, 지도 미세조정)**: (지시, 모범 응답) 쌍으로 응답 token의 next-token loss를 최소화하는 학습.
+
+**Preference data (선호 데이터)**: 같은 prompt $x$에 대한 두 응답 중 사람이 고른 것 $y_w$(chosen)와 고르지 않은 것 $y_l$(rejected).
+
+**Reward model (보상 모델)**: $(x, y)$를 받아 사람이 얼마나 선호할지 점수 $r(x, y)$를 내는 모델.
+
+**RLHF (Reinforcement Learning from Human Feedback)**: reward model을 학습하고, 그 reward를 최대화하되 원래 모델에서 너무 멀어지지 않도록(KL 정규화) policy를 RL(보통 PPO)로 학습하는 방법.
+
+**DPO (Direct Preference Optimization)**: reward model과 RL 없이 선호 데이터로 바로 policy를 학습하는 방법. RLHF 목적 함수의 최적해를 대입해 얻는다.
+*Optimizes the policy directly on preference pairs via a classification-style loss derived from the KL-regularized RL objective.*
+
+**PEFT (Parameter-Efficient Fine-Tuning)**: 원래 weight는 고정하고 아주 적은 파라미터만 학습하는 방법들. BitFit(bias만), adapter, prompt/prefix tuning, LoRA 등.
+
+**LoRA (Low-Rank Adaptation)**: weight 변화량을 저랭크 행렬 곱 $BA$로 제한해 학습하는 방법.
+*Learns a low-rank update BA to frozen weights.*
+
+**QLoRA**: base 모델을 4-bit(NF4)로 양자화해 고정하고 그 위에 LoRA를 학습하는 방법.
+
+### 1. SFT
+
+prompt $x$, 응답 $y = (y_1, \dots, y_m)$. 응답 token에 대해서만 cross-entropy([ml-basics 04](/learning-website/ml-basics/04-cross-entropy-softmax/))를 계산한다:
+
+$$
+\mathcal{L}_{\text{SFT}}(\theta) = -\sum_{t=1}^{m} \log \pi_\theta(y_t \mid x, y_{\lt t})
+$$
+
+pretraining과 같은 loss지만 prompt 부분은 mask해서 loss에 넣지 않는다. 데이터는 수천~수십만 쌍으로 작지만 품질이 중요하다.
+
+### 2. RLHF
+
+**(1) Reward model.** Bradley-Terry 모델은 사람이 $y_w$를 $y_l$보다 선호할 확률을 $P(y_w \succ y_l) = \sigma\big(r(x, y_w) - r(x, y_l)\big)$로 둔다. reward model $r_\phi$는 이 확률의 negative log-likelihood로 학습한다:
+
+$$
+\mathcal{L}_{\text{RM}}(\phi) = -\log \sigma\big(r_\phi(x, y_w) - r_\phi(x, y_l)\big)
+$$
+
+reward의 차이만 의미가 있다(모든 응답에 같은 상수를 더해도 loss가 같다).
+
+**(2) KL 정규화 RL.** policy $\pi_\theta$를 SFT 모델 $\pi_{\text{ref}}$에서 시작해
+
+$$
+\max_{\pi} \; \mathbb{E}_{x,\, y \sim \pi}\big[r(x, y)\big] - \beta\, \mathrm{KL}\big(\pi(\cdot \mid x)\, \Vert\, \pi_{\text{ref}}(\cdot \mid x)\big)
+$$
+
+를 PPO로 최적화한다. KL 항이 없으면 policy가 reward model의 허점을 파고들어(reward hacking) 이상한 문장을 만든다. PPO는 학습하는 policy, 고정된 reference, 고정된 reward model, 학습하는 value model까지 **모델 4개**를 메모리에 올려야 하고, 생성(sampling)을 반복해야 해서 비싸고 불안정하다.
+
+### 3. DPO 유도
+
+**최적 policy의 닫힌 형태.** $\pi^*(y \mid x) = \frac{1}{Z(x)} \pi_{\text{ref}}(y \mid x) \exp\big(r(x, y)/\beta\big)$, $Z(x) = \sum_y \pi_{\text{ref}}(y \mid x) e^{r(x,y)/\beta}$로 두면 RL 목적 함수를 이렇게 다시 쓸 수 있다($x$ 하나에 대해):
+
+$$
+\mathbb{E}_{\pi}[r] - \beta\, \mathbb{E}_{\pi}\!\left[\log \frac{\pi}{\pi_{\text{ref}}}\right]
+= -\beta\, \mathbb{E}_{\pi}\!\left[\log \frac{\pi}{\pi_{\text{ref}}\, e^{r/\beta}}\right]
+= -\beta\, \mathrm{KL}(\pi \,\Vert\, \pi^*) + \beta \log Z
+$$
+
+$\log Z$는 $\pi$와 무관하고 KL은 0 이상이므로, $\pi = \pi^*$일 때 최대다.
+
+**reward를 policy로 표현.** 위 식을 $r$에 대해 풀면
+
+$$
+r(x, y) = \beta \log \frac{\pi^*(y \mid x)}{\pi_{\text{ref}}(y \mid x)} + \beta \log Z(x)
+$$
+
+**Bradley-Terry에 대입.** 차이를 취하면 $\beta \log Z(x)$가 지워진다. 그래서 reward model 없이 policy만으로 선호 확률을 쓸 수 있고, 같은 negative log-likelihood가 DPO loss가 된다:
+
+$$
+\mathcal{L}_{\text{DPO}}(\theta) = -\log \sigma\!\left(
+\beta \log \frac{\pi_\theta(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)}
+- \beta \log \frac{\pi_\theta(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)}
+\right)
+$$
+
+$\hat r_\theta(x, y) = \beta \log \frac{\pi_\theta}{\pi_{\text{ref}}}$를 **implicit reward**라 하고, 괄호 안을 margin $m$이라 하자. gradient는
+
+$$
+\nabla_\theta \mathcal{L}_{\text{DPO}} = -\beta\, \sigma(-m)\, \big[\nabla_\theta \log \pi_\theta(y_w \mid x) - \nabla_\theta \log \pi_\theta(y_l \mid x)\big]
+$$
+
+chosen의 확률은 올리고 rejected는 내리되, 이미 margin이 큰(잘 구분하는) 쌍은 $\sigma(-m)$이 작아서 덜 학습한다. 필요한 것은 학습하는 policy와 고정된 reference 둘뿐이고, 생성 없이 주어진 데이터의 log-prob만 계산하면 된다.
+
+### 4. LoRA
+
+pretrained weight $W_0 \in \mathbb{R}^{d \times k}$를 고정하고 변화량을 저랭크로 제한한다:
+
+$$
+h = W_0 x + \frac{\alpha}{r} B A x, \qquad B \in \mathbb{R}^{d \times r},\; A \in \mathbb{R}^{r \times k},\; r \ll \min(d, k)
+$$
+
+- 학습 파라미터는 $r(d + k)$개. full은 $dk$개다.
+- $A$는 random, $B = 0$으로 초기화한다. 그래서 학습 시작 시 $BA = 0$, 출력이 원래 모델과 정확히 같다.
+- $\alpha / r$는 $r$을 바꿔도 learning rate를 다시 맞출 필요가 적게 하려는 scale이다.
+- 학습 후 $W = W_0 + \frac{\alpha}{r} BA$로 **합쳐(merge)** 두면 추론 구조와 latency가 원래와 같다. adapter처럼 layer를 추가하지 않는다.
+- fine-tuning에 필요한 weight 변화가 실제로 저랭크에 가깝다는 관찰(intrinsic dimension)이 근거다.
+
+### 5. 학습 메모리
+
+mixed precision + Adam([ml-basics 08](/learning-website/ml-basics/08-adam-adamw/))로 full fine-tuning할 때 파라미터당:
+
+| 항목 | byte |
+|---|---|
+| FP16 weight | 2 |
+| FP16 gradient | 2 |
+| FP32 master weight | 4 |
+| Adam $m$, $v$ (FP32) | 4 + 4 |
+| **합** | **16** |
+
+LoRA는 base weight에 대해 gradient와 optimizer 상태가 없으므로 base는 FP16 weight 2 byte만, LoRA 파라미터만 16 byte다. QLoRA는 base를 **NF4**(정규분포 weight에 맞춘 4-bit 형식, quantile을 같은 확률 간격으로 잡음)로 저장하고, block 64마다 두는 scale을 다시 8-bit로 양자화(double quantization)해서 base를 파라미터당 약 4.127 bit로 줄인다. 계산할 때는 해당 layer만 BF16으로 풀어 쓴다. gradient는 4-bit base를 **통과해** LoRA로 흐르지만 base 자체는 갱신하지 않는다.
+
+### 6. 그 밖의 post-training
+
+- **다른 PEFT**: BitFit(bias만 학습), adapter(layer 사이에 작은 MLP 삽입, 추론 latency 증가), prompt/prefix tuning(입력이나 각 layer에 학습 가능한 가상 token 추가).
+- **Multimodal LLM**: vision encoder의 출력을 projection 해서 LLM 입력 token처럼 넣고, 주로 projection과 LLM 일부를 post-training한다(LLaVA류).
+- **Prompting**: in-context learning(예시를 prompt에 넣기), chain-of-thought(중간 추론을 쓰게 하기)는 weight를 바꾸지 않는 적응 방법이다. 대신 prompt가 길어져 추론 비용이 는다.
+
+## Worked example
+
+### 예제 1. LoRA 파라미터 수 (LLaMA-7B, r = 16)
+
+$d = 4096$, FFN $f = 11008$, 32 layers.
+
+- $W_q, W_v$에만: 행렬당 $16 \times (4096 + 4096) = 131{,}072$, layer당 2개, 32 layers → $8{,}388{,}608$ (전체의 0.12%)
+- linear 7개 모두($q, k, v, o$, gate, up, down): $4 \times 131{,}072 + 3 \times 16 \times (4096 + 11008) = 524{,}288 + 724{,}992 = 1{,}249{,}280$ per layer → $39{,}976{,}960$ (0.59%)
+
+### 예제 2. 7B 학습 메모리 (activation 제외)
+
+파라미터 $N = 6{,}738{,}415{,}616$, LoRA는 linear 7개 r = 16.
+
+- full: $16N = 107.8$ GB
+- LoRA (FP16 base): $2N + 16 \times 39{,}976{,}960 = 13.48 + 0.64 = 14.1$ GB
+- QLoRA: base $4.127$ bit $\to$ 3.48 GB, LoRA 0.64 GB → 4.1 GB
+
+double quantization의 bit 수: NF4 4 bit + block 64마다 8-bit scale ($8/64 = 0.125$) + 256 block마다 FP32 scale ($32 / (64 \cdot 256) = 0.002$) = 4.127 bit.
+
+### 예제 3. DPO loss 하나
+
+$\beta = 0.1$. policy와 reference의 log-prob: chosen $-12.0$ / $-12.5$, rejected $-10.0$ / $-9.8$.
+
+1. chosen log-ratio: $-12.0 - (-12.5) = 0.5$
+2. rejected log-ratio: $-10.0 - (-9.8) = -0.2$
+3. margin $m = 0.1 \times (0.5 - (-0.2)) = 0.07$
+4. loss $= -\log \sigma(0.07) = 0.6588$, gradient 가중치 $\sigma(-0.07) = 0.4825$
+
+rejected의 **절대** log-prob(-10)이 chosen(-12)보다 높아도, reference 대비로 보면 chosen은 올라갔고 rejected는 내려갔으므로 margin은 양수다. DPO가 보는 것은 reference 대비 변화다.
+
+## 코드
+
+```python
+import numpy as np
+rng = np.random.default_rng(0)
+sig = lambda z: 1 / (1 + np.exp(-z))
+
+# 1) LoRA: W = W0 + (alpha/r) B A,  B는 0으로 초기화 -> 학습 시작 시 출력이 원래 모델과 같다
+d, k, n = 64, 64, 512
+W0 = rng.normal(0, 0.1, (d, k))
+dW_true = rng.normal(size=(d, 4)) @ rng.normal(size=(4, k)) * 0.05     # 목표 변화는 rank 4
+X = rng.normal(size=(n, k))
+Y = X @ (W0 + dW_true).T
+def train_lora(r, steps=3000, lr=0.02, alpha=None):
+    alpha = alpha or r
+    A = rng.normal(0, 1 / np.sqrt(k), (r, k)); B = np.zeros((d, r))
+    assert np.allclose(X @ (W0 + alpha / r * B @ A).T, X @ W0.T)           # 시작점 = 원래 모델
+    for _ in range(steps):
+        E = X @ (W0 + alpha / r * B @ A).T - Y                               # (n, d)
+        G = E.T @ X / n                                                      # dL/dW (W0는 고정)
+        gB, gA = alpha / r * G @ A.T, alpha / r * B.T @ G
+        B -= lr * gB; A -= lr * gA
+    W = W0 + alpha / r * B @ A
+    return np.linalg.norm(W - W0 - dW_true) / np.linalg.norm(dW_true), r * (d + k)
+print("LoRA fit of a rank-4 update (d = k = 64, full = 4,096 params)")
+for r in (1, 2, 4, 8):
+    err, p = train_lora(r)
+    print(f"  r={r}: trainable {p:5,} params, relative error of learned update {err:.3f}")
+
+# 2) 7B 모델의 LoRA 파라미터 수 (r = 16)
+d, f, L = 4096, 11008, 32
+lora = lambda din, dout, r: r * (din + dout)
+qv = 2 * lora(d, d, 16) * L
+all_lin = (4 * lora(d, d, 16) + 3 * lora(d, f, 16)) * L
+N = 6_738_415_616
+print(f"\nLoRA r=16 on q,v   : {qv:,} ({qv / N:.2%} of 7B)")
+print(f"LoRA r=16 on all 7 : {all_lin:,} ({all_lin / N:.2%} of 7B)")
+
+# 3) 학습 메모리 (activation 제외, GB = 1e9 B)
+full = N * 16                      # FP16 weight 2 + FP16 grad 2 + FP32 master 4 + Adam m 4 + v 4
+lora_mem = N * 2 + all_lin * 16
+nf4_bits = 4 + 8 / 64 + 32 / (64 * 256)   # NF4 + double quant (블록 64의 FP8 absmax, 256 블록마다 FP32 scale)
+qlora_mem = N * nf4_bits / 8 + all_lin * 16
+print(f"\nfull fine-tuning (Adam, mixed precision): {full / 1e9:6.1f} GB")
+print(f"LoRA (FP16 frozen base)                 : {lora_mem / 1e9:6.1f} GB")
+print(f"QLoRA (NF4 base, {nf4_bits:.3f} bit/param)       : {qlora_mem / 1e9:6.1f} GB")
+
+# 4) DPO loss 하나 계산
+beta = 0.1
+lp_w, lr_w, lp_l, lr_l = -12.0, -12.5, -10.0, -9.8     # policy / reference log-prob (chosen, rejected)
+margin = beta * ((lp_w - lr_w) - (lp_l - lr_l))
+print(f"\nDPO: margin {margin:.3f}, loss {-np.log(sig(margin)):.4f}, gradient weight sigma(-margin) {sig(-margin):.4f}")
+
+# 5) DPO의 최적점 = KL 정규화 RL의 최적 policy pi_ref * exp(r / beta) / Z (응답 4개짜리 장난감)
+beta = 1.0
+r = np.array([1.0, 0.5, 0.0, -1.0])              # 진짜 reward (DPO는 이걸 모름)
+pi_ref = np.array([0.1, 0.4, 0.3, 0.2])
+target = pi_ref * np.exp(r / beta); target /= target.sum()
+logits = np.log(pi_ref).copy()
+for _ in range(20000):                            # 모든 쌍의 기대 DPO loss를 gradient descent
+    logp = logits - np.log(np.exp(logits).sum())
+    h = beta * (logp - np.log(pi_ref))            # implicit reward
+    g = np.zeros(4)
+    for i in range(4):
+        for j in range(4):
+            if i == j: continue
+            p_ij = sig(r[i] - r[j])               # Bradley-Terry: 사람이 i를 j보다 선호할 확률
+            g_h = -p_ij * sig(-(h[i] - h[j]))     # d/dh_i of -log sigma(h_i - h_j), 가중치 p_ij
+            g[i] += g_h; g[j] -= g_h
+    gl = beta * g                                  # dh/dlogp = beta
+    gl = gl - np.exp(logp) * gl.sum()              # logp = log softmax(logits)
+    logits -= 0.5 * gl
+pi = np.exp(logits) / np.exp(logits).sum()
+print("\nDPO solution     :", np.round(pi, 4))
+print("pi_ref*exp(r/b)/Z:", np.round(target, 4))
+```
+
+```text
+LoRA fit of a rank-4 update (d = k = 64, full = 4,096 params)
+  r=1: trainable   128 params, relative error of learned update 0.760
+  r=2: trainable   256 params, relative error of learned update 0.559
+  r=4: trainable   512 params, relative error of learned update 0.000
+  r=8: trainable 1,024 params, relative error of learned update 0.000
+
+LoRA r=16 on q,v   : 8,388,608 (0.12% of 7B)
+LoRA r=16 on all 7 : 39,976,960 (0.59% of 7B)
+
+full fine-tuning (Adam, mixed precision):  107.8 GB
+LoRA (FP16 frozen base)                 :   14.1 GB
+QLoRA (NF4 base, 4.127 bit/param)       :    4.1 GB
+
+DPO: margin 0.070, loss 0.6588, gradient weight sigma(-margin) 0.4825
+
+DPO solution     : [0.2083 0.5054 0.2299 0.0564]
+pi_ref*exp(r/b)/Z: [0.2083 0.5054 0.2299 0.0564]
+```
+
+볼 포인트:
+- 목표 변화량이 rank 4이면 LoRA $r = 4$부터 거의 정확하게 맞춘다(학습 파라미터 512개, full 4,096개). $r$이 부족하면 오차가 남는다. 실제 fine-tuning은 변화량이 정확히 저랭크는 아니지만 r = 8~64로 full과 비슷한 성능이 나오는 경우가 많다.
+- 마지막 부분은 reward를 모르는 DPO가, 선호 확률만 보고 KL 정규화 RL의 최적 policy $\pi_{\text{ref}}\, e^{r/\beta} / Z$에 그대로 도달한다는 것을 응답 4개짜리 예제로 확인한다. 이 예제만 $\beta = 1$로 두었다($\beta = 0.1$이면 거의 one-hot이라 보기 어렵다).
+
+## 흔한 오해
+
+<Aside type="caution" title="DPO는 RL을 버렸으니 RLHF와 다른 것을 최적화한다?">
+DPO는 같은 KL 정규화 목적 함수의 최적해를 대입해 얻은 것이라, 데이터가 충분하면 같은 policy에 도달한다(코드 마지막 출력). 차이는 최적화 방법이다. reward model, sampling, value model 없이 분류 문제처럼 푼다. 대신 주어진 선호 데이터 밖의 응답은 직접 다루지 않아서, 온라인으로 생성하며 학습하는 RL과 결과가 달라질 수 있다.
+</Aside>
+
+<Aside type="caution" title="LoRA는 추론할 때 연산이 늘어난다?">
+학습 후 BA를 W0에 더해 합치면 행렬 하나로 돌아가므로 추론 비용이 그대로다. 합치지 않고 여러 LoRA를 바꿔 끼우며 serving할 때만(multi-LoRA serving) 작은 추가 연산이 생긴다.
+</Aside>
+
+<Aside type="caution" title="QLoRA는 4-bit 연산으로 학습한다?">
+weight는 NF4로 저장하지만 forward와 backward 계산은 layer마다 BF16으로 풀어서 한다. 줄어드는 것은 저장 메모리다. 그래서 속도는 LoRA보다 약간 느리다(dequantize 비용).
+</Aside>
+
+<Aside type="caution" title="LoRA로 학습하면 메모리가 학습 파라미터 비율(0.6%)만큼 준다?">
+base weight는 forward와 backward에 필요해서 메모리에 그대로 있고, activation 메모리도 sequence 길이와 batch에 비례해 남는다. 줄어드는 것은 gradient와 optimizer 상태다. 그래서 7B가 108 GB에서 0.6%인 0.6 GB가 아니라 14 GB가 된다.
+</Aside>
+
+## Efficient ML 연결
+
+- **13번 레슨**: QLoRA의 NF4와 double quantization은 13번 레슨의 group quantization을 학습에 쓴 것이다. 13번 레슨의 서술형처럼 메모리를 byte 단위로 세는 습관이 그대로 쓰인다.
+- **Efficient training (Lec 15 이후)**: 큰 모델 학습의 메모리는 weight, gradient, optimizer 상태, activation 네 가지다. LoRA는 앞의 둘을, gradient checkpointing은 activation을, ZeRO/FSDP는 여러 GPU로 나눠서 줄인다.
+- **On-device adaptation**: 10번 레슨에서 본 MCU용 on-device training(TinyTL의 bias만 학습, sparse update)과 같은 질문이다. 무엇을 고정하고 무엇만 학습하면 메모리 안에 들어가는가.
+- **Edge LLM / serving**: base 모델 하나에 작업별 LoRA(수십 MB)를 여러 개 두고 요청마다 바꿔 끼우면 GPU 하나로 많은 fine-tuned 모델을 serving할 수 있다(S-LoRA, Punica).
+
+## 체크 퀴즈
+
+<Quiz
+  q="5120 × 5120 weight 행렬 하나에 rank 8 LoRA를 붙이면 학습 파라미터는 몇 개인가?"
+  options={['81,920', '40,960', '26,214,400', '209,715,200']}
+  answer={0}
+  explain="B는 5120 × 8, A는 8 × 5120이라 8 × (5120 + 5120) = 81,920. 40,960은 A, B 중 하나만 센 값이다. 26,214,400은 full fine-tuning 파라미터 수, 209,715,200은 r × d × k로 더하기 대신 곱한 값이다."
+/>
+
+<Quiz
+  q="13B 모델을 mixed precision Adam으로 full fine-tuning할 때 weight, gradient, optimizer 상태에 필요한 메모리는 약? (activation 제외)"
+  options={['26 GB', '52 GB', '104 GB', '208 GB']}
+  answer={3}
+  explain="파라미터당 FP16 weight 2 + FP16 gradient 2 + FP32 master 4 + Adam m 4 + v 4 = 16 byte, 13 × 10^9 × 16 = 208 GB. 26 GB는 FP16 weight만, 52 GB는 FP32 weight만 센 값이다. 104 GB는 Adam의 m, v를 빼먹은 8 byte로 계산한 값이다."
+/>
+
+<Quiz
+  q="beta = 0.2다. chosen 응답의 log-prob가 policy -20, reference -21이고, rejected는 policy -15, reference -14다. DPO loss는 약?"
+  options={['0.127', '0.513', '0.913', '1.313']}
+  answer={1}
+  explain="margin = 0.2 × ((-20 + 21) - (-15 + 14)) = 0.2 × (1 + 1) = 0.4, loss = -log sigma(0.4) = 0.513. 0.127은 beta를 빼먹고 margin 2로 계산한 값, 0.913은 chosen과 rejected를 뒤집어 margin -0.4로 계산한 값, 1.313은 reference를 빼고 policy log-prob 차이(-20 - (-15))만 쓴 값이다."
+/>
+
+<Quiz
+  q="LoRA로 fine-tuning한 모델이 추론 latency를 늘리지 않는 이유는?"
+  options={['LoRA는 attention layer에만 붙기 때문', 'rank r이 작아서 추가 연산을 무시할 수 있기 때문', '학습이 끝난 뒤 W0 + (alpha / r) BA를 하나의 행렬로 합쳐 원래와 같은 구조로 실행할 수 있기 때문', 'B를 0으로 초기화하기 때문']}
+  answer={2}
+  explain="BA는 W0와 같은 shape의 행렬이므로 더해서 하나로 합칠 수 있고, 그러면 추가 연산이 전혀 없다. 합치지 않으면 rank가 작아도 별도 matmul과 kernel 호출이 생긴다. B = 0 초기화는 학습 시작 시 출력을 원래 모델과 같게 하려는 것이고, LoRA는 FFN에도 붙일 수 있다."
+/>
+
+## 서술형
+
+### 문제. Reward model과 RLHF vs DPO의 메모리
+
+(a) reward model이 chosen에 1.2, rejected에 0.4를 줬다. Bradley-Terry로 본 선호 확률과 reward model loss를 구하라.
+
+(b) (a)에서 loss를 chosen reward $r_w$로 미분한 값을 구하고, 학습이 $r_w$를 어느 방향으로 바꾸는지 설명하라.
+
+(c) 7B 모델($N = 6{,}738{,}415{,}616$)을 full fine-tuning으로 PPO 학습한다. policy와 value model(같은 7B 크기)은 학습하고(파라미터당 16 B), reference와 reward model(7B)은 FP16으로 고정한다. weight, gradient, optimizer 상태의 메모리는? 같은 조건의 DPO는?
+
+(d) DPO를 QLoRA로 한다(linear 7개 r = 16, LoRA 파라미터 39,976,960개, base 4.127 bit). reference 모델을 따로 올리지 않아도 되는 이유를 설명하고 메모리를 구하라.
+
+<details>
+<summary>풀이 보기</summary>
+
+**(a)** $P = \sigma(1.2 - 0.4) = \sigma(0.8) = 0.690$. loss $= -\log 0.690 = 0.371$.
+
+**(b)** $\frac{\partial}{\partial r_w}\big[-\log \sigma(r_w - r_l)\big] = -\big(1 - \sigma(r_w - r_l)\big) = -0.310$. gradient descent는 gradient의 반대로 가므로 $r_w$를 올리고(같은 크기로 $r_l$을 내리고), 차이가 커질수록 $1 - \sigma$가 작아져 덜 움직인다.
+
+**(c)** PPO: $(16 + 16 + 2 + 2) N = 36N = 242.6$ GB. DPO: policy 16 + reference 2 = $18N = 121.3$ GB. reference의 log-prob를 데이터셋에 대해 미리 계산해 두면 reference도 내릴 수 있어 $16N = 107.8$ GB다. PPO는 여기에 생성(sampling)과 KV cache 메모리, 생성 시간도 든다.
+
+**(d)** LoRA에서 adapter를 끄면(또는 $BA$를 더하지 않으면) 모델이 정확히 학습 전 모델, 즉 reference가 된다. 그래서 같은 base로 adapter를 켜서 policy log-prob를, 꺼서 reference log-prob를 계산하면 된다.
+
+메모리: base $6.738 \times 10^9 \times 4.127 / 8 = 3.48$ GB + LoRA $39{,}976{,}960 \times 16 = 0.64$ GB = 약 4.1 GB. (c)의 121 GB에서 30배 가까이 줄었다. activation(긴 응답 두 개의 forward, backward)은 따로 들고, 실제로는 이것이 가장 크다.
+
+</details>
+
+## 더 읽을거리
+
+- [MIT 6.5940 Fall 2026 코스 페이지](https://hanlab.mit.edu/courses/2026-fall-65940)
+- [Training language models to follow instructions with human feedback (InstructGPT, Ouyang et al., 2022)](https://arxiv.org/abs/2203.02155)
+- [Direct Preference Optimization: Your Language Model is Secretly a Reward Model (Rafailov et al., 2023)](https://arxiv.org/abs/2305.18290)
+- [LoRA: Low-Rank Adaptation of Large Language Models (Hu et al., 2021)](https://arxiv.org/abs/2106.09685)
+- [QLoRA: Efficient Finetuning of Quantized LLMs (Dettmers et al., 2023)](https://arxiv.org/abs/2305.14314)
+- [Visual Instruction Tuning (LLaVA, Liu et al., 2023)](https://arxiv.org/abs/2304.08485)
