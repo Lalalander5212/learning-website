@@ -1,0 +1,360 @@
+---
+title: "Lec 13. LLM Quantization and Deployment"
+description: "MIT 6.5940 Fall 2026 Lecture 13. LLM activation outlier 때문에 W8A8이 어려운 이유, SmoothQuant의 scale migration, AWQ의 activation-aware weight scaling(W4A16), W4A8KV4(QServe)를 유도하고, 메모리와 decode tokens/s, serving batch로 효과를 계산하기"
+track: efficientml
+module: genai
+est: 40min
+prereq: [efficientml/12-transformer-and-llm, efficientml/06-quantization-part2]
+sidebar:
+  order: 13
+---
+import Quiz from '../../../components/Quiz.astro';
+import YouTube from '../../../components/YouTube.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<YouTube id="8TbTEyeQd8I" title="EfficientML.ai Lecture 13 - LLM Quantization and Deployment (MIT 6.5940 Fall 2026)" />
+
+<Aside type="note" title="이 레슨 쓰는 법">
+영상을 보고 아래 노트로 정리한 뒤 문제를 푼다. 노트는 강의를 옮겨 적은 것이 아니라 강의가 다루는 주제를 이 사이트의 다른 레슨과 이어서 다시 유도한 것이다. 슬라이드는 [코스 페이지](https://hanlab.mit.edu/courses/2026-fall-65940)에 있다.
+</Aside>
+
+## 왜 필요한가
+
+12번 레슨에서 7B 모델은 FP16 weight만 12.6 GiB이고, decode는 token마다 weight 전체를 읽는 memory-bound 연산이라는 것을 봤다. bit 수를 줄이면 메모리와 tokens/s가 거의 그대로 비례해서 좋아진다. 그런데 05, 06번 레슨의 방법을 LLM에 그대로 쓰면 큰 모델(약 6.7B 이상)에서 정확도가 무너진다. activation의 몇몇 channel에 다른 값보다 수십~수백 배 큰 **outlier**가 있기 때문이다. 이 레슨은 그 문제를 수식으로 보고, SmoothQuant(W8A8), AWQ(W4A16), QServe(W4A8KV4)가 각각 무엇을 어디로 옮겨서 해결하는지 정리한다.
+
+## 직관: 저울 하나로 코끼리와 개미 재기
+
+```text
+ activation X (token × channel)          weight W (in-channel × out)
+ ch:   0    1    2   ...  97  ...         대부분 고르고 작음
+      0.3 -0.8  0.5  ...  58  ...        
+     -0.2  0.6 -0.1  ... -63  ...        
+      ↑ 대부분 ±1                ↑ channel 97은 항상 ±60 (outlier channel)
+
+ per-tensor INT8: 눈금 = 63/127 ≈ 0.5  →  ±1짜리 값은 눈금 -2..2 다섯 개만 씀 (정보 대부분 손실)
+
+ SmoothQuant: channel 97을 s로 나누고, 그만큼 W의 97번 행에 s를 곱함
+              X/s · sW = XW  (수학적으로 같음)  →  activation의 어려움을 weight로 일부 넘김
+```
+
+곱 $XW$는 그대로 두고 **어느 쪽이 양자화하기 어려운 값을 떠안을지**를 조정하는 것이 이 강의의 공통된 아이디어다.
+
+## 정식 설명
+
+### 용어
+
+**Activation outlier (활성값 이상치)**: 특정 channel에서 일관되게 나타나는, 나머지보다 크기가 수십 배 이상인 activation 값. 큰 LLM에서 layer norm 뒤 몇몇 channel에 체계적으로 나타난다.
+*Activation values in a few fixed channels whose magnitude is orders larger than the rest.*
+
+**W8A8**: weight와 activation을 모두 INT8로 양자화해 INT8 GEMM으로 계산하는 방식. prefill과 큰 batch(compute-bound)를 빠르게 한다.
+
+**W4A16 (weight-only quantization)**: weight만 INT4로 저장하고, 계산 직전에 FP16으로 dequantize해 FP16 연산을 하는 방식. decode(memory-bound)를 빠르게 한다.
+
+**Per-token / per-channel quantization**: activation 행렬에서 token(행)마다 / channel(열)마다 scale을 따로 두는 것. weight는 output channel마다 scale을 둔다(06번 레슨(#granularity-scale을-몇-개-둘까)).
+
+**SmoothQuant**: activation의 channel별 크기를 scale $s$로 나누고 weight에 곱해, 양자화 난이도를 activation에서 weight로 옮기는 후처리(post-training) 기법.
+*A post-training method that migrates quantization difficulty from activations to weights via per-channel scaling.*
+
+**AWQ (Activation-aware Weight Quantization)**: activation이 큰 input channel의 weight가 출력 오차에 더 중요하다는 점을 이용해, 그 channel의 weight를 키운 뒤 양자화해 오차를 줄이는 weight-only 기법.
+
+**Salient channel (중요 채널)**: 출력에 큰 영향을 주는 input channel. AWQ는 weight 크기가 아니라 **activation 크기**로 고른다.
+
+### 1. 왜 activation outlier가 문제인가
+
+linear layer $Y = XW$, $X \in \mathbb{R}^{T \times C}$. INT8 GEMM을 쓰려면 $X$의 scale이 **행(token) 단위나 tensor 단위**여야 한다. 정수 누적 $\sum_j q_{X,tj}\, q_{W,jo}$ 바깥으로 scale을 꺼내려면 scale이 합의 index $j$(channel)에 의존하면 안 되기 때문이다:
+
+$$
+Y_{to} \approx \sum_j (S_{X,t}\, q_{X,tj})(S_{W,o}\, q_{W,jo}) = S_{X,t} S_{W,o} \sum_j q_{X,tj}\, q_{W,jo}
+$$
+
+$S_X$가 channel $j$마다 다르면 이렇게 꺼낼 수 없다. 그런데 outlier는 **channel 방향**으로 있다. per-token scale이라도 각 token 행 안에 outlier channel이 있으므로 scale이 outlier에 맞춰지고, 나머지 channel은 눈금 몇 개만 쓰게 된다. weight는 반대로 비교적 고르다.
+
+### 2. SmoothQuant
+
+input channel $j$마다 $s_j > 0$를 정해
+
+$$
+Y = X W = \big(X\, \text{diag}(s)^{-1}\big) \big(\text{diag}(s)\, W\big) = \hat X \hat W
+$$
+
+수학적으로 똑같다. $\text{diag}(s)^{-1}$은 앞 layer(LayerNorm의 $\gamma$나 이전 linear)에 미리 곱해 두므로 실행 시 비용이 없다. $s_j$는 migration strength $\alpha$로
+
+$$
+s_j = \frac{\max \lvert X_j \rvert^{\alpha}}{\max \lvert W_j \rvert^{1 - \alpha}}
+$$
+
+($X_j$: activation의 channel $j$ 열, calibration 데이터에서 잰 값. $W_j$: weight의 input channel $j$ 행.) $\alpha = 0.5$면
+
+$$
+\max \lvert \hat X_j \rvert = \frac{\max \lvert X_j \rvert}{s_j} = \sqrt{\max \lvert X_j \rvert \max \lvert W_j \rvert} = \max \lvert W_j \rvert\, s_j = \max \lvert \hat W_j \rvert
+$$
+
+channel마다 activation과 weight의 최댓값이 같아진다. 어려움을 반반 나눈 것이다. $\alpha$가 크면 activation 쪽을 더 평평하게 하고 weight가 더 어려워진다. 모델에 따라 0.5~0.85를 쓴다.
+
+### 3. AWQ (W4A16)
+
+INT4 weight-only quantization에서 group(예: input channel 128개)마다 scale $\Delta = \max \lvert w \rvert / q_{\max}$를 둔다. 반올림 오차는 $\lvert Q(w) - w \rvert \le \Delta / 2$이고, 출력 오차에는 **그 weight에 곱해지는 activation 크기** $\lvert x \rvert$가 곱해진다. 그래서 activation이 큰 channel(salient)의 weight 오차가 출력에 크게 들어간다. weight 크기가 큰 channel이 중요한 것이 아니다.
+
+해법 1: salient channel 1%만 FP16으로 남긴다. 정확도는 좋지만 한 행렬에 형식이 섞여서 kernel이 비효율적이다.
+
+해법 2 (AWQ): salient channel의 weight에 $s > 1$을 곱하고, activation을 $s$로 나눈다.
+
+$$
+Q(w \cdot s) \cdot \frac{x}{s}
+\quad\Rightarrow\quad
+\text{오차} \approx \frac{\lvert Q(ws) - ws \rvert \cdot \lvert x \rvert}{s} \le \frac{\Delta' }{2} \cdot \frac{\lvert x \rvert}{s}
+$$
+
+$ws$가 group 최댓값이 되지 않는 한 $\Delta' = \Delta$이므로 출력 오차 상한이 $1/s$로 준다. $s$를 너무 키우면 $ws$가 group 최댓값이 되어 $\Delta'$가 커지고 같은 group의 다른 weight 오차가 늘어난다. AWQ는 $s = (\text{평균} \lvert x_j \rvert)^{\alpha}$로 두고 $\alpha$를 layer마다 calibration 데이터로 grid search한다. backprop이 없어서 빠르고, calibration 데이터에 덜 overfit한다. 모든 weight가 INT4로 균일해 kernel이 단순하다.
+
+**GPTQ**는 다른 접근이다. weight를 열 하나씩 양자화하고, 생긴 오차를 아직 양자화하지 않은 열에 Hessian(입력의 2차 통계)을 써서 보정한다.
+
+### 4. 어느 방식을 언제 쓰나
+
+| 방식 | 메모리 | 빠르게 하는 곳 | 계산 |
+|---|---|---|---|
+| W8A8 (SmoothQuant) | weight 1/2 | prefill, 큰 batch (compute-bound) | INT8 tensor core |
+| W4A16 (AWQ, GPTQ) | weight 약 1/4 | decode, batch 1 (memory-bound) | INT4 → FP16 dequant 후 FP16 연산 |
+| W4A8KV4 (QServe) | weight 1/4, KV cache 1/4 | 큰 batch serving | INT4 → INT8 변환 후 INT8 연산 |
+
+W4A16은 batch가 크면 오히려 느려질 수 있다. compute-bound 영역에서는 연산이 FP16 그대로인데 dequantize 오버헤드가 붙기 때문이다. QServe는 weight를 INT4로 저장하되 INT8로 풀어 INT8 tensor core를 쓰고, KV cache도 4-bit로 저장해 serving batch를 키운다. dequantize를 싸게 하려고 2단계(progressive) group quantization을 쓴다.
+
+### 5. 배포: edge와 serving
+
+- **Edge (batch 1)**: decode tokens/s ≈ 대역폭 / weight byte. W4A16 kernel이 핵심이다. TinyChat, llama.cpp 같은 엔진은 INT4 weight를 register에서 바로 풀어 곱하고, 11번 레슨의 SIMD, unrolling을 쓴다.
+- **Serving (큰 batch)**: step마다 weight를 한 번 읽고 batch 안 모든 sequence의 KV cache를 읽는다. batch가 커지면 KV cache가 메모리와 대역폭을 지배하므로 KV cache quantization과 관리(PagedAttention: KV cache를 page 단위로 나눠 단편화를 줄임)가 중요해진다.
+
+## Worked example
+
+### 예제 1. SmoothQuant 손 계산
+
+$$
+X = \begin{bmatrix} 1 & 40 \\ -2 & 60 \end{bmatrix}, \qquad
+W = \begin{bmatrix} 0.5 & -0.3 \\ 0.1 & 0.05 \end{bmatrix}
+$$
+
+1. channel별 최댓값: $\max \lvert X_0 \rvert = 2$, $\max \lvert X_1 \rvert = 60$, $\max \lvert W_0 \rvert = 0.5$, $\max \lvert W_1 \rvert = 0.1$
+2. $\alpha = 0.5$: $s_0 = \sqrt{2 / 0.5} = 2$, $s_1 = \sqrt{60 / 0.1} = 24.49$
+3. $\hat X = \begin{bmatrix} 0.5 & 1.633 \\ -1 & 2.449 \end{bmatrix}$, $\hat W = \begin{bmatrix} 1.0 & -0.6 \\ 2.449 & 1.225 \end{bmatrix}$. channel마다 $\max \lvert \hat X_j \rvert = \max \lvert \hat W_j \rvert$ (1 = 1, 2.449 = 2.449).
+
+per-tensor INT8로 channel 0의 값을 비교하면:
+
+- 원래: scale $60 / 127 = 0.4724$. $1 \to \text{round}(2.12) = 2 \to 0.945$, $-2 \to -4 \to -1.890$. 상대 오차 5.5%, 눈금 ±4 안에서만 쓴다.
+- smoothing 후: scale $2.449 / 127 = 0.01929$. $0.5 \to 26 \to 0.5015$ (0.3%), $-1 \to -52 \to -1.0029$ (0.3%).
+
+### 예제 2. AWQ가 오차를 줄이는 원리
+
+INT4 대칭($q_{\max} = 7$) group: $\{0.8, -0.6, 0.27, 0.1\}$. $\Delta = 0.8 / 7 = 0.11429$. $w = 0.27$에 곱해지는 activation은 $\lvert x \rvert = 10$(salient)이다.
+
+- 그대로: $0.27 / \Delta = 2.3625 \to 2 \to 0.2286$. weight 오차 0.0414, 출력 오차 $0.0414 \times 10 = 0.414$
+- $s = 2$: $ws = 0.54$(group 최댓값 0.8보다 작아 $\Delta$ 그대로). $0.54 / \Delta = 4.725 \to 5 \to 0.5714$, 오차 0.0314. activation이 $x / 2$이므로 실제 오차는 $0.0314 / 2 = 0.0157$, 출력 오차 0.157
+
+출력 오차가 2.6배 줄었다. 반올림 오차 자체는 운에 따라 바뀌지만 상한 $\Delta / 2$가 $1/s$로 나뉘는 것이 핵심이다.
+
+### 예제 3. 메모리와 decode tokens/s
+
+7B(6.74B 파라미터), KV cache 무시.
+
+| 형식 | bit/weight | 크기 | 100 GB/s | 1000 GB/s |
+|---|---|---|---|---|
+| FP16 | 16 | 13.48 GB | 7.4 tok/s | 74 tok/s |
+| W8 | 8 | 6.74 GB | 14.8 | 148 |
+| W4 g128 (FP16 scale + zero) | $4 + 32/128 = 4.25$ | 3.58 GB | 27.9 | 279 |
+
+group마다 FP16 scale과 zero point(16 bit씩)를 두면 weight당 $32 / 128 = 0.25$ bit가 추가된다.
+
+## 코드
+
+```python
+import numpy as np
+rng = np.random.default_rng(0)
+
+def quant_sym(x, bits, axis=None):
+    """대칭 linear quantization 후 바로 dequantize (fake quant). axis: scale을 공유하는 축"""
+    qmax = 2 ** (bits - 1) - 1
+    m = np.abs(x).max() if axis is None else np.abs(x).max(axis=axis, keepdims=True)
+    s = np.maximum(m, 1e-8) / qmax
+    return np.clip(np.round(x / s), -qmax, qmax) * s
+
+def rel_err(y, ref):
+    return np.linalg.norm(y - ref) / np.linalg.norm(ref)
+
+# LLM activation 흉내: 대부분 channel은 작고, 몇 개 channel에 큰 outlier가 고정적으로 있다
+T, C, O = 64, 512, 512
+X = rng.normal(size=(T, C))
+outlier_ch = rng.choice(C, 6, replace=False)
+X[:, outlier_ch] *= 60
+W = rng.normal(0, C ** -0.5, size=(C, O))
+Y = X @ W
+
+# 1) W8A8: weight per-output-channel, activation per-tensor vs per-token
+Wq = quant_sym(W, 8, axis=0)
+print("W8A8 relative output error")
+print(f"  activation per-tensor : {rel_err(quant_sym(X, 8) @ Wq, Y):.4f}")
+print(f"  activation per-token  : {rel_err(quant_sym(X, 8, axis=1) @ Wq, Y):.4f}")
+print(f"  activation per-channel: {rel_err(quant_sym(X, 8, axis=0) @ Wq, Y):.4f}  (정확하지만 INT8 GEMM에 못 씀)")
+
+# 2) SmoothQuant: s_j = max|X_j|^a / max|W_j|^(1-a),  X' = X / s,  W' = s W  ->  X'W' = XW
+def smooth(X, W, a):
+    s = np.abs(X).max(0) ** a / np.abs(W).max(1) ** (1 - a)
+    return X / s, W * s[:, None]
+for a in (0.0, 0.25, 0.5, 0.75, 1.0):
+    Xs, Ws = smooth(X, W, a)
+    assert np.allclose(Xs @ Ws, Y)
+    err = rel_err(quant_sym(Xs, 8, axis=1) @ quant_sym(Ws, 8, axis=0), Y)
+    print(f"  SmoothQuant alpha={a:.2f} (per-token A8, per-channel W8): {err:.4f}")
+
+# 3) W4A16 (group 128): round-to-nearest vs 중요 channel FP16 유지 vs AWQ식 scaling
+def quant_group(W, bits=4, g=128):
+    Cin, O = W.shape
+    Wg = W.reshape(Cin // g, g, O)                  # input channel 방향으로 g개씩 묶음
+    return quant_sym(Wg, bits, axis=1).reshape(Cin, O)
+act = np.abs(X).mean(0)                             # channel별 평균 activation 크기
+print("\nW4A16 (group 128) relative output error")
+print(f"  RTN                     : {rel_err(X @ quant_group(W), Y):.4f}")
+keep = np.argsort(act)[-int(0.01 * C):]             # activation 큰 1% channel
+Wk = quant_group(W); Wk[keep] = W[keep]
+print(f"  keep top-1% channels FP16: {rel_err(X @ Wk, Y):.4f}")
+best = None
+for a in np.linspace(0, 1, 11):
+    s = act ** a; s = s / np.sqrt(s.max() * s.min())  # 중요한 channel일수록 크게 키운다
+    err = rel_err((X / s) @ quant_group(W * s[:, None]), Y)
+    best = min(best or (err, a), (err, a))
+print(f"  AWQ-style scaling (best alpha={best[1]:.1f}): {best[0]:.4f}")
+
+# 4) Decode tokens/s 상한 = bandwidth / (weight bytes), 7B, KV cache 무시
+N = 6.74e9
+for name, bits in [("FP16", 16), ("W8", 8), ("W4 g128 (+FP16 scale, zero)", 4 + 32 / 128)]:
+    gb = N * bits / 8 / 1e9
+    print(f"{name:28s}: {gb:5.2f} GB, 100 GB/s -> {100 / gb:5.1f} tok/s, 1000 GB/s -> {1000 / gb:6.1f} tok/s")
+```
+
+```text
+W8A8 relative output error
+  activation per-tensor : 0.0654
+  activation per-token  : 0.0373
+  activation per-channel: 0.0095  (정확하지만 INT8 GEMM에 못 씀)
+  SmoothQuant alpha=0.00 (per-token A8, per-channel W8): 0.0376
+  SmoothQuant alpha=0.25 (per-token A8, per-channel W8): 0.0141
+  SmoothQuant alpha=0.50 (per-token A8, per-channel W8): 0.0086
+  SmoothQuant alpha=0.75 (per-token A8, per-channel W8): 0.0148
+  SmoothQuant alpha=1.00 (per-token A8, per-channel W8): 0.0397
+
+W4A16 (group 128) relative output error
+  RTN                     : 0.1193
+  keep top-1% channels FP16: 0.0491
+  AWQ-style scaling (best alpha=0.3): 0.0451
+FP16                        : 13.48 GB, 100 GB/s ->   7.4 tok/s, 1000 GB/s ->   74.2 tok/s
+W8                          :  6.74 GB, 100 GB/s ->  14.8 tok/s, 1000 GB/s ->  148.4 tok/s
+W4 g128 (+FP16 scale, zero) :  3.58 GB, 100 GB/s ->  27.9 tok/s, 1000 GB/s ->  279.3 tok/s
+```
+
+볼 포인트:
+- activation을 per-channel로 양자화하면 오차가 가장 작지만(0.0095) INT8 GEMM 바깥으로 scale을 꺼낼 수 없다. SmoothQuant($\alpha = 0.5$)는 per-token activation으로도 그보다 작은 오차(0.0086)를 낸다.
+- $\alpha = 0$은 smoothing이 없는 것과 비슷하고, $\alpha = 1$은 outlier를 전부 weight로 넘겨 이번에는 weight 양자화가 망가진다. 중간이 최적이다.
+- AWQ식 scaling은 형식을 섞지 않고도 1% channel을 FP16으로 남긴 것과 비슷하거나 더 좋다. 이 장난감 예제는 outlier를 인위로 넣은 것이라 실제 LLM의 숫자와는 다르다. 경향만 본다.
+
+## 흔한 오해
+
+<Aside type="caution" title="weight가 큰 channel이 중요하니 그 channel을 보호하면 된다?">
+출력 오차는 weight 오차 곱하기 activation 크기다. AWQ 논문에서도 weight 크기로 고른 1%를 보호하는 것은 무작위로 고른 것과 비슷하고, activation 크기로 고른 1%를 보호해야 효과가 크다. 그래서 activation-aware다.
+</Aside>
+
+<Aside type="caution" title="W4A16이면 모든 상황에서 FP16보다 4배 빠르다?">
+4배 가까이 빨라지는 것은 weight 읽기가 병목인 decode, 작은 batch일 때다. prefill이나 큰 batch는 compute-bound라 연산이 FP16 그대로이고, dequantize 오버헤드만 늘어 더 느릴 수도 있다. 그 영역은 W8A8이나 W4A8이 맞다.
+</Aside>
+
+<Aside type="caution" title="SmoothQuant는 추가 연산이 필요하다?">
+diag(s)^-1은 앞 LayerNorm의 gamma나 앞 linear의 weight에, diag(s)는 이 layer의 weight에 미리 곱해 둔다. 실행 시점의 모델은 구조가 같고 숫자만 바뀐 것이라 추가 비용이 없다.
+</Aside>
+
+<Aside type="caution" title="activation outlier는 몇 token에서 우연히 생기는 노이즈다?">
+outlier는 특정 channel에 체계적으로 나타나고, 모델이 커질수록 뚜렷해진다(약 6.7B 이상). 그래서 channel 단위로 다루는 SmoothQuant가 통한다. outlier를 잘라 내면(clipping) 정확도가 크게 떨어진다. 모델이 그 값을 실제로 쓰기 때문이다.
+</Aside>
+
+## Efficient ML 연결
+
+- **05, 06번 레슨**: scale, zero point, granularity, group quantization이 그대로 쓰인다. group 128은 06번 레슨의 group quantization이고, 예제 3의 0.25 bit가 그 비용이다.
+- **12번 레슨**: KV cache가 serving 메모리를 지배하므로 KV4가 batch 크기를 몇 배 키운다(서술형). GQA와 KV quantization은 곱해져서 같이 효과를 낸다.
+- **Roofline**: [arch-foundations 22](/learning-website/arch-foundations/22-roofline-for-dl/#llm-prefill-vs-decode)의 prefill(compute-bound) vs decode(memory-bound) 구분이 W8A8과 W4A16 중 무엇을 쓸지 정한다.
+- **Edge LLM**: 휴대폰, 노트북, Jetson에서 7B~8B 모델은 거의 항상 4-bit weight로 돌린다(llama.cpp의 Q4 형식, MLC-LLM, TinyChat). 다음 강의들의 pruning, sparsity, 긴 context, 효율적 attention도 같은 메모리 예산 안에서 조합된다.
+
+## 체크 퀴즈
+
+<Quiz
+  q="어떤 input channel의 calibration 최댓값이 activation 100, weight 0.25다. SmoothQuant alpha = 0.5일 때 이 channel의 smoothing factor s는?"
+  options={['400', '20', '0.05', '10']}
+  answer={1}
+  explain="s = sqrt(100) / sqrt(0.25) = 10 / 0.5 = 20. 그러면 activation 최댓값 100 / 20 = 5, weight 최댓값 0.25 × 20 = 5로 같아진다. 400은 제곱근을 빼먹은 값, 0.05는 분자 분모를 뒤집은 값, 10은 weight 항을 빼먹은 값이다."
+/>
+
+<Quiz
+  q="13B 모델을 INT4, group 크기 64, group마다 FP16 scale 하나(zero point 없음)로 저장하면 weight 크기는 약?"
+  options={['6.91 GB', '6.5 GB', '7.31 GB', '26 GB']}
+  answer={0}
+  explain="weight당 4 + 16/64 = 4.25 bit. 13 × 10^9 × 4.25 / 8 = 6.91 GB. 6.5 GB는 scale을 빼먹은 값, 7.31 GB는 zero point까지 있다고 보고 4 + 32/64 = 4.5 bit로 계산한 값, 26 GB는 FP16이다."
+/>
+
+<Quiz
+  q="W4A16(weight-only INT4)로 바꿨더니 batch 1 decode는 크게 빨라졌는데, 긴 prompt의 prefill은 거의 빨라지지 않았다. 가장 알맞은 설명은?"
+  options={['prefill에서는 KV cache를 쓰지 않아서 quantization이 적용되지 않는다', 'INT4 weight는 prefill 때 자동으로 FP32로 바뀐다', 'prefill은 activation이 outlier가 없어서 효과가 없다', 'prefill은 많은 token을 한 번에 계산하는 compute-bound 연산이라, weight 읽기를 줄여도 FP16 연산량은 그대로이고 dequantize 오버헤드만 붙는다']}
+  answer={3}
+  explain="decode는 token마다 weight 전체를 읽는 memory-bound 연산이라 weight byte를 4분의 1로 줄이면 거의 비례해 빨라진다. prefill은 같은 weight를 수천 token이 재사용해 arithmetic intensity가 높으므로 병목이 연산이다. W4A16은 연산을 FP16으로 하므로 prefill 속도는 그대로다. 이 영역은 W8A8, W4A8처럼 낮은 정밀도 연산을 쓰는 방식이 빠르게 한다."
+/>
+
+<Quiz
+  q="AWQ가 activation이 큰 1% channel을 FP16으로 남기는 대신 그 channel의 weight를 키운 뒤 양자화하는 주된 이유는?"
+  options={['FP16 channel을 남기면 정확도가 오히려 떨어지기 때문', 'weight를 키우면 group scale이 항상 작아지기 때문', '한 행렬에 INT4와 FP16이 섞이면 kernel이 비효율적이라, 모든 weight를 균일한 INT4로 두면서 비슷한 오차 감소를 얻기 위해', 'activation을 s로 나누면 activation도 INT4로 양자화할 수 있기 때문']}
+  answer={2}
+  explain="1% channel을 FP16으로 남기는 것도 정확도는 좋지만 mixed precision이라 하드웨어 효율이 나쁘다. scaling은 수학적으로 같은 연산을 유지하면서 salient weight의 출력 오차 상한을 1/s로 줄인다. weight를 키우면 group 최댓값을 넘을 경우 scale이 오히려 커지고, AWQ는 activation을 FP16 그대로 둔다(W4A16)."
+/>
+
+## 서술형
+
+### 문제. 24 GB GPU에서 13B 모델 serving
+
+13B 모델(파라미터 $13 \times 10^9$, MHA, $L = 40$, head 40개, head 차원 128)을 메모리 24 GB, 대역폭 1008 GB/s인 GPU에서 serving한다. runtime과 activation용으로 2 GB를 빼 둔다. 모든 요청은 context 4096이다. GB는 $10^9$ B.
+
+(a) FP16, W8A8, W4A16(group 128, FP16 scale + zero) 각각의 weight 크기를 구하고 어느 것이 들어가는지 보라.
+
+(b) FP16 KV cache의 token당 크기를 구하라. W8A8과 W4A16 각각에서 남은 메모리에 동시에 넣을 수 있는 요청 수(batch)는?
+
+(c) W4A16, KV16에서 (b)의 최대 batch로 decode할 때, step마다 weight 전체와 모든 요청의 KV cache를 한 번 읽는다고 보자. 전체 throughput(tokens/s) 상한은? batch 1이고 KV cache를 무시할 때와 비교하라.
+
+(d) KV cache를 4-bit(scale 무시)로 줄이면(W4A16 weight 그대로) 최대 batch와 throughput 상한은?
+
+<details>
+<summary>풀이 보기</summary>
+
+**(a)**
+
+- FP16: $13 \times 10^9 \times 2 = 26$ GB → 24 GB에 안 들어간다.
+- W8A8: 13 GB
+- W4A16: $13 \times 10^9 \times 4.25 / 8 = 6.906$ GB
+
+**(b)** $2 \times 40 \times 40 \times 128 \times 2 = 819{,}200$ B/token. 요청 하나(4096 token)는 $3.355$ GB.
+
+- W8A8: 남은 메모리 $24 - 13 - 2 = 9$ GB → $9 / 3.355 = 2.68$ → batch 2
+- W4A16: $24 - 6.906 - 2 = 15.094$ GB → $15.094 / 3.355 = 4.50$ → batch 4
+
+**(c)** batch 4: 읽는 양 $6.906 + 4 \times 3.355 = 20.33$ GB. step 수 $1008 / 20.33 = 49.6$ /s, 요청 4개가 step마다 token 하나씩이므로 $4 \times 49.6 \approx 198$ tokens/s.
+
+batch 1, KV 무시: $1008 / 6.906 = 146$ tokens/s. batch를 4로 늘렸는데 throughput이 1.36배밖에 안 늘었다. 읽는 양의 3분의 2가 KV cache이기 때문이다.
+
+**(d)** KV4면 요청 하나가 $3.355 / 4 = 0.839$ GB. $15.094 / 0.839 = 17.99$ → batch 17 (18은 들어가지 않는다).
+
+읽는 양 $6.906 + 17 \times 0.839 = 21.17$ GB → $1008 / 21.17 = 47.6$ step/s → $17 \times 47.6 \approx 810$ tokens/s.
+
+KV cache를 4-bit로 줄이자 같은 GPU에서 throughput이 약 4배 늘었다. 큰 batch serving에서 KV cache quantization이 weight quantization만큼 중요하다는 것이 QServe(W4A8KV4)의 출발점이다. 실제로는 prefill, attention 연산, scheduling 때문에 이 상한보다 낮다.
+
+</details>
+
+## 더 읽을거리
+
+- [MIT 6.5940 Fall 2026 코스 페이지](https://hanlab.mit.edu/courses/2026-fall-65940)
+- [SmoothQuant: Accurate and Efficient Post-Training Quantization for Large Language Models (Xiao et al., 2022)](https://arxiv.org/abs/2211.10438)
+- [AWQ: Activation-aware Weight Quantization for LLM Compression and Acceleration (Lin et al., 2023)](https://arxiv.org/abs/2306.00978)
+- [GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers (Frantar et al., 2022)](https://arxiv.org/abs/2210.17323)
+- [QServe: W4A8KV4 Quantization and System Co-design for Efficient LLM Serving (Lin et al., 2024)](https://arxiv.org/abs/2405.04532)
+- [LLM.int8(): 8-bit Matrix Multiplication for Transformers at Scale (Dettmers et al., 2022)](https://arxiv.org/abs/2208.07339)
+- [Efficient Memory Management for Large Language Model Serving with PagedAttention (Kwon et al., 2023)](https://arxiv.org/abs/2309.06180)
