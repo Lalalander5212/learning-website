@@ -1,0 +1,360 @@
+---
+title: "Lec 15. Long Context LLM"
+description: "MIT 6.5940 Fall 2026 Lecture 15. context를 늘릴 때 생기는 세 가지 벽(RoPE 위치 외삽, O(T^2) prefill, O(T) KV cache)을 계산하고, position interpolation/NTK scaling, StreamingLLM(attention sink), DuoAttention, Quest, linear attention/SSM이 각각 어느 벽을 넘는지 정리하기"
+track: efficientml
+module: genai
+est: 40min
+prereq: [efficientml/12-transformer-and-llm, efficientml/13-llm-quantization]
+sidebar:
+  order: 15
+---
+import Quiz from '../../../components/Quiz.astro';
+import YouTube from '../../../components/YouTube.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<YouTube id="q0WQyW1inqk" title="EfficientML.ai Lecture 15 - Long Context LLM (MIT 6.5940 Fall 2026)" />
+
+<Aside type="note" title="이 레슨 쓰는 법">
+영상을 보고 아래 노트로 정리한 뒤 문제를 푼다. 노트는 강의를 옮겨 적은 것이 아니라 강의가 다루는 주제를 이 사이트의 다른 레슨과 이어서 다시 유도한 것이다. 슬라이드는 [코스 페이지](https://hanlab.mit.edu/courses/2026-fall-65940)에 있다.
+</Aside>
+
+## 왜 필요한가
+
+책 한 권, 코드 저장소 전체, 몇 시간짜리 대화, agent의 긴 작업 기록을 한 번에 넣으려면 context가 수십만 token이어야 한다. 그런데 4K~8K로 학습한 모델에 긴 입력을 넣으면 세 가지 벽에 부딪힌다. (1) 학습 때 본 적 없는 위치라 품질이 무너진다. (2) prefill attention 연산이 $T^2$으로 늘어난다. (3) KV cache가 $T$에 비례해 GPU 메모리를 넘긴다(12번 레슨에서 8B 모델 128K context는 16 GiB). 이 레슨은 세 벽을 숫자로 재고, 각 기법이 어느 벽을 넘는지 정리한다.
+
+## 직관: 긴 회의록 읽기
+
+```text
+ 위치 벽:  시계 바늘이 학습 때 한 바퀴도 못 돈 바늘(느린 주파수)이 있음
+           → 긴 입력에서 처음 보는 각도가 나옴 → 위치를 압축(interpolation)해서 본 각도 안에 넣기
+
+ 연산 벽:  token마다 앞의 모든 token과 비교 → T^2
+ 메모리 벽: 모든 token의 K, V를 들고 있어야 함 → T
+
+ 줄이는 방법
+   StreamingLLM : 맨 앞 몇 token(attention sink) + 최근 window만 유지
+   DuoAttention : head마다 다르게. 멀리 찾아보는 retrieval head만 전부, 나머지는 sink + window
+   Quest        : 전부 저장하되, 지금 query에 필요한 page만 읽기
+   Linear attn / SSM : 과거를 고정 크기 state로 요약 (메모리 O(1), 대신 손실 압축)
+```
+
+## 정식 설명
+
+### 용어
+
+**Context length (컨텍스트 길이)**: 모델이 한 번에 참조하는 token 수 $T$.
+
+**Length extrapolation (길이 외삽)**: 학습 때보다 긴 입력에서 모델이 제대로 동작하는 능력.
+*The ability to work on sequences longer than those seen in training.*
+
+**Position interpolation (PI, 위치 보간)**: 긴 입력의 위치를 학습 길이 안으로 비례해서 줄여(위치 $m \to m / s$) 본 적 있는 범위의 각도만 쓰게 하는 방법.
+
+**NTK-aware scaling**: RoPE의 base를 키워, 빠른 주파수(가까운 위치 구분)는 거의 그대로 두고 느린 주파수만 늘리는 방법.
+
+**Attention sink (어텐션 싱크)**: 내용과 상관없이 많은 attention 가중치를 받는 맨 앞 몇 개 token.
+*Initial tokens that absorb a large share of attention regardless of their content.*
+
+**Retrieval head / streaming head**: 먼 과거의 특정 token을 찾아보는 head와, 최근 token과 sink만 보는 head.
+
+**Needle in a haystack (건초더미 속 바늘)**: 긴 문서 아무 위치에 넣은 사실 하나를 찾게 하는 평가.
+
+**State space model (SSM)**: 과거를 고정 크기 state로 요약하며 순환적으로 갱신하는 sequence 모델(Mamba 등). 메모리가 context 길이에 무관하다.
+
+### 1. 위치 벽: RoPE 외삽
+
+12번 레슨(#5-positional-encoding)에서 RoPE는 차원 쌍 $j$를 위치 $m$에서 각도 $m \theta_j$만큼 회전했다. $\theta_j = b^{-2j/d_h}$, 파장은 $\lambda_j = 2\pi / \theta_j$.
+
+- 빠른 쌍($j = 0$): $\theta_0 = 1$ rad/token, 파장 6.28 token. 가까운 위치를 구분한다.
+- 느린 쌍($j = 63$, $d_h = 128$, $b = 10^4$): 파장 약 54,000 token. 학습 길이 4096에서는 한 바퀴의 일부만 돈다.
+
+파장이 학습 길이보다 긴 쌍은 학습 중에 **각도 일부만** 봤다. 더 긴 입력에서는 처음 보는 각도가 나오고 attention이 무너진다. 이것이 외삽 실패의 주 원인이다.
+
+**Position interpolation.** 목표 길이 $L' = s L$일 때 위치를 $m / s$로 바꾼다. 모든 쌍의 각도가 $1/s$로 줄어 학습 범위 안에 들어온다. 대가로 빠른 쌍의 token 간 각도 차이도 $1/s$로 줄어 가까운 위치 구분이 흐려진다. 짧은 fine-tuning(수백~수천 step)으로 회복한다.
+
+**NTK-aware scaling.** base를 $b' = b \cdot s^{d_h / (d_h - 2)}$로 바꾼다. 가장 느린 쌍($j = d_h/2 - 1$)은
+
+$$
+\theta'_{\text{slow}} = b'^{-(d_h - 2)/d_h} = b^{-(d_h - 2)/d_h} \cdot s^{-1} = \theta_{\text{slow}} / s
+$$
+
+로 PI와 같이 $1/s$가 되고, 빠른 쌍($j = 0$)은 $\theta'_0 = 1$로 그대로다. 그 사이는 지수적으로 이어진다. 가까운 위치 구분을 유지하면서 먼 위치만 압축한다. YaRN은 주파수 대역별로 PI와 원래 값을 섞고 attention temperature를 보정하는 정교한 버전이다.
+
+### 2. 연산 벽: prefill
+
+12번 레슨의 token당 attention 연산 $4 L t d$를 $t = 1..T$로 더하면 prefill 전체의 attention 연산은
+
+$$
+\sum_{t=1}^{T} 4 L t d \approx 2 L d T^2
+$$
+
+linear 연산은 $2 N T$. $T$가 커지면 attention이 지배한다. FlashAttention은 메모리 이동을 줄여 빠르게 하지만 FLOPs는 같다. FLOPs를 줄이려면 **보는 token 수**를 줄여야 한다(sparse attention).
+
+### 3. 메모리 벽: KV cache
+
+KV cache는 $T$에 비례한다(12번 레슨의 $2 L g d_h b$ byte/token). Llama-3-8B($L = 32$, KV head 8, $d_h = 128$, FP16)는 token당 131,072 B, 128K context면 16 GiB로 FP16 weight(16 GB)와 비슷해진다.
+
+### 4. StreamingLLM: attention sink
+
+최근 $W$개 token만 남기는 sliding window를 쓰면 메모리가 고정되지만, 맨 앞 token이 window 밖으로 밀려나는 순간 perplexity가 폭발한다. 이유는 softmax다. attention 가중치의 합은 항상 1이라, 특별히 볼 것이 없는 head도 어딘가에 가중치를 둬야 한다. 학습 중 모델은 **모든 token이 볼 수 있는 맨 앞 token**을 그 쓰레기통(sink)으로 쓰게 된다. sink를 지우면 그 가중치가 다른 token으로 흩어져 분포가 깨진다.
+
+해법: 맨 앞 4개 정도의 sink token과 최근 $W$개를 유지한다. KV cache와 token당 연산이 $T$와 무관하게 고정되어 무한히 긴 스트림을 처리할 수 있다. 단, window 밖의 내용은 **잊는다**. 긴 대화를 끊김 없이 이어가는 데는 좋지만 긴 문서에서 정보를 찾는 데는 쓸 수 없다.
+
+### 5. DuoAttention: head마다 다르게
+
+모든 head가 먼 과거를 볼 필요는 없다. 실제로 소수의 **retrieval head**만 먼 token을 찾고, 대부분의 **streaming head**는 sink와 최근 token만 본다. DuoAttention은 head마다 0~1 gate를 두고 full attention과 streaming attention을 섞은 출력이 원래 출력과 같도록, gate에 L1 penalty를 걸어 학습한다(합성 passkey 데이터, 모델 weight는 고정). gate가 큰 head만 retrieval head로 정해 full KV cache를 두고, 나머지는 sink + window만 둔다. retrieval head가 $f$ 비율이면 KV 메모리는
+
+$$
+\text{KV} \approx f \cdot T + (1 - f) \cdot (\text{sink} + W) \quad \text{(token 단위, head 평균)}
+$$
+
+prefill attention 연산도 streaming head에서는 $T \cdot W$에 비례하므로 같이 준다.
+
+### 6. Quest: query-aware sparsity
+
+KV cache를 줄이지 않고 **읽는 양**만 줄인다. decode는 memory-bound라 읽는 양이 곧 latency다. KV cache를 page(예: 16 token)로 나누고 page마다 key의 원소별 최솟값 $k^{\min}$, 최댓값 $k^{\max}$를 저장한다. query $q$와 page 안 어떤 key $k$의 내적은
+
+$$
+q \cdot k = \sum_i q_i k_i \le \sum_i \max\big(q_i k^{\min}_i,\; q_i k^{\max}_i\big)
+$$
+
+($q_i > 0$이면 $k_i$가 클수록, $q_i < 0$이면 작을수록 곱이 크다). 이 상한이 큰 top-$K$ page만 읽어 attention을 계산한다. 어떤 page가 중요한지는 지금의 query에 따라 다르므로(query-aware), 미리 버리는 H2O 같은 eviction보다 정보를 잃지 않는다.
+
+### 7. Transformer를 넘어서: linear attention과 SSM
+
+softmax $\exp(q \cdot k)$를 feature map 내적 $\phi(q)^\top \phi(k)$로 바꾸면 causal attention이
+
+$$
+o_t = \frac{\phi(q_t)^\top S_t}{\phi(q_t)^\top z_t},\qquad S_t = S_{t-1} + \phi(k_t) v_t^\top,\quad z_t = z_{t-1} + \phi(k_t)
+$$
+
+로 순환 계산된다. state $S_t \in \mathbb{R}^{d_h \times d_h}$는 $T$와 무관하다. token당 연산과 메모리가 $O(1)$이다. SSM(Mamba)도 입력에 따라 바뀌는 gate로 state를 갱신하는 같은 계열이다. 대가는 **손실 압축**이다. 고정 크기 state에 임의의 과거 token을 정확히 담을 수 없어서 needle 찾기, 정확한 복사에 약하다. 그래서 일부 layer만 attention으로 두는 hybrid 모델(Jamba 등)이 나온다.
+
+### 8. 학습과 평가
+
+- **긴 context fine-tuning**: PI나 NTK로 위치를 바꾼 뒤 긴 문서로 짧게 fine-tuning한다. LongLoRA는 학습 때 token을 group으로 나눠 group 안에서만 attention하고(head 절반은 group을 반 칸 shift) LoRA로 학습해 비용을 줄인다. 추론은 full attention 그대로다.
+- **평가**: perplexity는 긴 context를 실제로 쓰는지 잘 못 잰다(최근 token만 봐도 낮게 나옴). needle in a haystack, LongBench, RULER처럼 먼 위치의 정보를 써야 풀리는 과제로 잰다.
+
+## Worked example
+
+### 예제 1. 학습 중 한 바퀴도 못 돈 RoPE 쌍
+
+$d_h = 128$, $b = 10^4$, 학습 길이 4096. 쌍 $j$의 파장 $\lambda_j = 2\pi \cdot 10^{4 \cdot 2j/128}$.
+
+- $j = 0$: 6.28 token
+- $j = 63$: $2\pi \cdot 10^{4 \cdot 126/128} \approx 54{,}410$ token
+- $\lambda_j > 4096$인 쌍: 64개 중 18개 (코드 출력)
+
+이 18개 쌍은 학습에서 각도 일부만 봤다. 가장 느린 쌍은 학습 중 최대 $4095 \times 1.15 \times 10^{-4} = 0.473$ rad까지만 봤는데, 위치 16383에서는 1.892 rad가 된다.
+
+### 예제 2. 4096 → 16384 확장 (s = 4)
+
+| 방법 | 빠른 쌍 rad/token | 느린 쌍 rad/token | 위치 16383의 느린 쌍 각도 |
+|---|---|---|---|
+| 원래 | 1.000 | $1.15 \times 10^{-4}$ | 1.892 (학습 범위 밖) |
+| PI | 0.250 | $2.89 \times 10^{-5}$ | 0.473 |
+| NTK ($b' = 10^4 \cdot 4^{128/126}$) | 1.000 | $2.89 \times 10^{-5}$ | 0.473 |
+
+둘 다 느린 쌍을 학습 범위(최대 0.473 rad)에 넣는다. PI는 빠른 쌍까지 4배 느려져서 이웃 token의 각도 차이가 1 rad에서 0.25 rad로 줄고, NTK는 빠른 쌍을 그대로 둔다.
+
+### 예제 3. 128K context의 KV cache
+
+Llama-3-8B, FP16, token당 $2 \cdot 32 \cdot 8 \cdot 128 \cdot 2 = 131{,}072$ B.
+
+| 방식 | KV cache |
+|---|---|
+| full, 8K | 1.00 GiB |
+| full, 128K | 16.00 GiB |
+| full, 1M | 128.00 GiB |
+| StreamingLLM (4 + 2044) | 0.25 GiB, $T$와 무관 |
+| DuoAttention 25% retrieval @128K | $0.25 \times 16 + 0.75 \times 0.25 = 4.19$ GiB |
+| DuoAttention 50% retrieval @128K | 8.12 GiB |
+
+## 코드
+
+```python
+import numpy as np
+rng = np.random.default_rng(0)
+
+# 1) RoPE 주파수: head 차원 128, base 10000. 차원 쌍 j의 각속도 theta_j = base^(-2j/d), 파장 2*pi/theta_j
+d, base, L_train = 128, 10000.0, 4096
+j = np.arange(d // 2)
+theta = base ** (-2 * j / d)
+wave = 2 * np.pi / theta
+print(f"wavelength: fastest pair {wave[0]:.2f} tokens, slowest pair {wave[-1]:,.0f} tokens")
+print(f"pairs whose wavelength > {L_train} (never a full turn in training): {(wave > L_train).sum()} of {d // 2}")
+
+# 2) context 4096 -> 16384 (s = 4): position interpolation vs NTK-aware base scaling
+s = 4
+theta_pi = theta / s                                    # 위치를 m/s로: 모든 주파수가 1/s
+base_ntk = base * s ** (d / (d - 2))                    # 가장 느린 쌍만 1/s, 빠른 쌍은 거의 그대로
+theta_ntk = base_ntk ** (-2 * j / d)
+for name, th in [("original", theta), ("PI", theta_pi), ("NTK", theta_ntk)]:
+    print(f"{name:8s}: angle step per token fastest {th[0]:.3f} rad, slowest {th[-1]:.2e} rad, "
+          f"slowest-pair angle at pos 16383 = {16383 * th[-1]:.3f} rad")
+print(f"max slowest-pair angle seen in training = {4095 * theta[-1]:.3f} rad")
+
+# 3) KV cache: Llama-3-8B (32 layers, 8 KV heads, head dim 128, FP16)
+per_tok = 2 * 32 * 8 * 128 * 2
+for T in (8192, 131072, 1048576):
+    print(f"context {T:>9,}: full KV cache {per_tok * T / 2**30:7.2f} GiB")
+T = 131072
+stream = 4 + 2044                                       # attention sink 4개 + 최근 2044개
+print(f"StreamingLLM (4 sink + 2044 recent): {per_tok * stream / 2**30:.2f} GiB, constant in T")
+for frac in (0.25, 0.5):                                # DuoAttention: retrieval head 비율 frac만 full KV
+    mem = per_tok * (frac * T + (1 - frac) * stream)
+    print(f"DuoAttention, {frac:.0%} retrieval heads @128K: {mem / 2**30:.2f} GiB")
+
+# 4) Quest: page마다 key의 원소별 min/max를 두면 q.k의 상한을 싸게 계산할 수 있다
+T, dh, page = 4096, 64, 16
+K = 0.3 * rng.normal(size=(T, dh))                     # 대부분 key는 q와 무관한 작은 값
+q = rng.normal(size=dh)
+K[1234] = q.copy()                                       # q와 같은 방향의 바늘 key (needle)
+Kp = K.reshape(T // page, page, dh)
+kmin, kmax = Kp.min(1), Kp.max(1)
+upper = np.maximum(q * kmin, q * kmax).sum(1)          # 원소마다 q_i*k_i의 최대를 고름
+true_max = (Kp @ q).max(1)
+print(f"\nQuest: upper bound >= true page max for all pages: {np.all(upper >= true_max - 1e-9)}")
+top = np.argsort(upper)[-16:]                           # page 16개(= 256 token)만 읽음
+print(f"needle page {1234 // page} selected: {1234 // page in top}; tokens read {16 * page} of {T}")
+scores = K @ q / np.sqrt(dh); p = np.exp(scores - scores.max()); p /= p.sum()
+sel = np.concatenate([np.arange(pg * page, (pg + 1) * page) for pg in top])
+print(f"attention mass covered by selected pages: {p[sel].sum():.3f}")
+
+# 5) Linear attention: softmax 대신 feature map phi를 쓰면 causal attention을 고정 크기 state로 계산할 수 있다
+phi = lambda x: np.where(x > 0, x + 1, np.exp(x))      # elu(x) + 1 > 0
+T, dh = 32, 8
+Q, Kk, V = (rng.normal(size=(T, dh)) for _ in range(3))
+A = (phi(Q) @ phi(Kk).T) * np.tril(np.ones((T, T)))     # 병렬 형태 (T x T)
+out_par = (A @ V) / A.sum(1, keepdims=True)
+S, z, out_rec = np.zeros((dh, dh)), np.zeros(dh), []
+for t in range(T):                                      # 순환 형태: state S (dh x dh), z (dh)
+    S += np.outer(phi(Kk[t]), V[t]); z += phi(Kk[t])
+    out_rec.append(phi(Q[t]) @ S / (phi(Q[t]) @ z))
+print(f"\nlinear attention recurrent == parallel: {np.allclose(out_rec, out_par)}; "
+      f"state size {S.size + z.size} numbers regardless of T")
+```
+
+```text
+wavelength: fastest pair 6.28 tokens, slowest pair 54,410 tokens
+pairs whose wavelength > 4096 (never a full turn in training): 18 of 64
+original: angle step per token fastest 1.000 rad, slowest 1.15e-04 rad, slowest-pair angle at pos 16383 = 1.892 rad
+PI      : angle step per token fastest 0.250 rad, slowest 2.89e-05 rad, slowest-pair angle at pos 16383 = 0.473 rad
+NTK     : angle step per token fastest 1.000 rad, slowest 2.89e-05 rad, slowest-pair angle at pos 16383 = 0.473 rad
+max slowest-pair angle seen in training = 0.473 rad
+context     8,192: full KV cache    1.00 GiB
+context   131,072: full KV cache   16.00 GiB
+context 1,048,576: full KV cache  128.00 GiB
+StreamingLLM (4 sink + 2044 recent): 0.25 GiB, constant in T
+DuoAttention, 25% retrieval heads @128K: 4.19 GiB
+DuoAttention, 50% retrieval heads @128K: 8.12 GiB
+
+Quest: upper bound >= true page max for all pages: True
+needle page 77 selected: True; tokens read 256 of 4096
+attention mass covered by selected pages: 0.651
+
+linear attention recurrent == parallel: True; state size 72 numbers regardless of T
+```
+
+볼 포인트:
+- NTK scaling은 빠른 쌍(1.000 rad/token)을 건드리지 않고 느린 쌍만 PI와 같은 값($2.89 \times 10^{-5}$)으로 줄인다.
+- Quest의 상한은 모든 page에서 실제 최댓값 이상이고(그래서 중요한 page를 놓치지 않는 근거가 된다), 4096 token 중 256개만 읽어도 needle이 있는 page를 찾는다. 이 예제는 key를 일부러 단순하게 만든 것이라, 실제 모델에서의 recall과 속도는 논문 수치를 봐야 한다.
+- linear attention의 순환 계산이 $T \times T$ 병렬 계산과 같고, state는 $T$와 무관하게 72개 숫자다.
+
+## 흔한 오해
+
+<Aside type="caution" title="맨 앞 token이 중요한 내용을 담고 있어서 StreamingLLM이 남기는 것이다?">
+attention sink는 내용과 무관하다. 맨 앞 token을 줄바꿈 같은 의미 없는 token으로 바꿔도 sink 역할을 한다. softmax 가중치 합이 1이라 남는 가중치를 버릴 곳이 필요하고, 모든 위치에서 보이는 맨 앞 token이 그 역할을 학습한 것이다. 학습 때 전용 sink token을 하나 넣어 두면 그것 하나로 충분하다.
+</Aside>
+
+<Aside type="caution" title="StreamingLLM이면 100만 token 문서를 이해할 수 있다?">
+StreamingLLM은 무한히 긴 입력을 무너지지 않고 처리할 뿐이고, window 밖 내용은 잊는다. 긴 문서 질의응답이나 needle 찾기는 못 한다. 그 용도는 full KV를 일부 head에 남기는 DuoAttention이나 전부 저장하고 골라 읽는 Quest가 맞다.
+</Aside>
+
+<Aside type="caution" title="FlashAttention을 쓰면 긴 context의 연산 문제가 해결된다?">
+FlashAttention은 T × T 행렬을 메모리에 만들지 않아 메모리 이동과 activation 메모리를 줄일 뿐, FLOPs는 그대로 T^2이다. 128K에서 8B 모델의 prefill attention 연산은 linear의 2배가 넘는다(서술형). FLOPs를 줄이려면 보는 token 수를 줄이는 sparse attention이 필요하다.
+</Aside>
+
+<Aside type="caution" title="perplexity가 낮게 유지되면 긴 context를 잘 쓰는 것이다?">
+다음 token 예측은 대부분 최근 token만으로도 잘 된다. 긴 context에서 perplexity가 안정적이어도 먼 위치의 정보를 못 쓸 수 있다. needle in a haystack, RULER 같은 검색형 평가로 확인해야 한다.
+</Aside>
+
+## Efficient ML 연결
+
+- **12, 13번 레슨**: KV cache 공식과 GQA, KV quantization은 긴 context에서 효과가 곱해진다. GQA(8 KV head) + KV4 + DuoAttention을 같이 쓰면 128K KV cache가 1 GiB 근처까지 줄어든다.
+- **Roofline**: prefill은 $T^2$ 연산으로 compute-bound, decode는 KV cache 읽기로 memory-bound다. Quest는 decode 읽는 양을, DuoAttention은 둘 다를 줄인다.
+- **Edge LLM**: 휴대폰은 메모리가 작아서 긴 context가 먼저 KV cache에서 막힌다. sink + window(StreamingLLM)는 on-device 장시간 대화의 기본 전략이다.
+- **Agent, RAG**: 긴 context와 검색(RAG)은 서로 대체재다. 수백만 token 문서는 필요한 부분만 검색해 넣고, 수십만 token까지는 long context로 직접 넣는 식으로 나눠 쓴다.
+
+## 체크 퀴즈
+
+<Quiz
+  q="40 layers, KV head 8개, head 차원 128, FP16 모델로 context 262,144 token을 처리한다. KV cache 크기는?"
+  options={['20 GiB', '40 GiB', '80 GiB', '160 GiB']}
+  answer={1}
+  explain="2 × 40 × 8 × 128 × 2 B = 163,840 B/token, × 262,144 = 40 GiB. 20 GiB는 K, V 중 하나만 센 값, 80 GiB는 FP32(4 byte)로 계산한 값, 160 GiB는 query head 32개를 KV head 수로 넣은 값이다."
+/>
+
+<Quiz
+  q="학습 길이 8192인 모델을 position interpolation으로 32768까지 늘렸다. 입력의 20000번째 위치는 RoPE에서 어떤 위치로 계산되나?"
+  options={['80000', '11808', '5000', '2500']}
+  answer={2}
+  explain="s = 32768 / 8192 = 4, 위치를 m / s로 바꾸므로 20000 / 4 = 5000. 80000은 s를 곱한 값, 11808은 학습 길이를 뺀 값, 2500은 s를 8로 잘못 계산한 값이다. interpolation은 모든 위치를 학습 범위 0~8191 안으로 비례해서 줄인다."
+/>
+
+<Quiz
+  q="sliding window attention에서 맨 앞 token들이 window 밖으로 밀려나면 perplexity가 급격히 나빠지는 이유는?"
+  options={['맨 앞 token에 문서 제목 같은 핵심 정보가 있어서', 'RoPE가 맨 앞 위치에서만 정확해서', 'KV cache가 비어서 attention을 계산할 수 없어서', 'softmax 가중치 합이 1이라 볼 것이 없을 때 남는 가중치를 맨 앞 token(attention sink)에 몰아 두도록 학습됐는데, 그 token이 사라지면 가중치가 다른 token으로 흩어져 분포가 깨져서']}
+  answer={3}
+  explain="attention sink는 내용이 아니라 위치 때문에 생긴다. 모든 token이 볼 수 있는 맨 앞 token이 남는 가중치를 받는 역할을 맡는다. 그래서 맨 앞 4개만 남겨도 회복되고, 맨 앞 token을 의미 없는 token으로 바꿔도 된다. window 안에 최근 token이 있으므로 attention 계산은 가능하다."
+/>
+
+<Quiz
+  q="linear attention이나 SSM(Mamba)이 긴 context에서 메모리를 고정할 수 있는 대신 생기는 약점은?"
+  options={['과거를 고정 크기 state로 요약하는 손실 압축이라, 먼 과거의 특정 token을 정확히 찾아오거나 복사하는 작업에 약하다', '학습을 병렬로 할 수 없다', 'token당 연산이 T에 비례해 늘어난다', 'causal mask를 쓸 수 없다']}
+  answer={0}
+  explain="state 크기가 T와 무관하니 T가 커질수록 담을 수 있는 정보에 한계가 생긴다. 그래서 needle 찾기, 긴 문맥 복사에서 attention보다 약하고, 일부 layer만 attention을 쓰는 hybrid 모델이 나온다. linear attention은 병렬 형태로 학습할 수 있고(코드의 병렬 계산), token당 연산은 O(1)이며, causal 구조 그대로다."
+/>
+
+## 서술형
+
+### 문제. 24 GB GPU에서 128K 문서 질의응답
+
+Llama-3-8B와 비슷한 모델: 파라미터 $N = 8.03 \times 10^9$, $L = 32$, $d = 4096$(query head 32 × 128), KV head 8, $d_h = 128$. weight는 INT4 group 128(4.25 bit), KV cache는 FP16. 문서 $T = 131{,}072$ token. GB는 $10^9$ B.
+
+(a) weight와 full KV cache의 크기를 구하고 24 GB에 들어가는지 보라.
+
+(b) prefill의 linear 연산($2NT$)과 attention 연산($2 L d T^2$)을 구하고 비율을 구하라. 실효 200 TFLOPS면 prefill 시간은?
+
+(c) DuoAttention으로 head의 25%만 retrieval head(full attention), 75%는 sink 4 + window 2044로 바꾼다. streaming head의 token은 최대 2048개만 보므로 그 attention 연산은 $4 L d T \cdot 2048$에 비례한다(head 비율을 곱해서). attention 연산, prefill 시간, KV cache를 다시 구하라.
+
+<details>
+<summary>풀이 보기</summary>
+
+**(a)** weight $8.03 \times 10^9 \times 4.25 / 8 = 4.27$ GB. KV cache $2 \cdot 32 \cdot 8 \cdot 128 \cdot 2 \times 131{,}072 = 17.18$ GB (16 GiB). 합 21.45 GB로 24 GB에 겨우 들어간다. activation과 runtime 여유가 거의 없고, 요청 두 개는 불가능하다.
+
+**(b)**
+
+- linear: $2 \times 8.03 \times 10^9 \times 131{,}072 = 2.105 \times 10^{15}$
+- attention: $2 \times 32 \times 4096 \times 131{,}072^2 = 4.504 \times 10^{15}$
+- 비율: attention이 linear의 2.14배
+
+prefill 시간 $(2.105 + 4.504) \times 10^{15} / (2 \times 10^{14}) = 33.0$ s. 질문 하나에 답을 시작하기까지 30초가 넘는다.
+
+**(c)** attention: $0.25 \times 4.504 \times 10^{15} + 0.75 \times 4 \times 32 \times 4096 \times 131{,}072 \times 2048 = 1.126 \times 10^{15} + 0.105 \times 10^{15} = 1.231 \times 10^{15}$.
+
+prefill 시간 $(2.105 + 1.231) \times 10^{15} / (2 \times 10^{14}) = 16.7$ s, 약 2배 빨라진다. 이제 linear가 더 크다.
+
+KV cache: $131{,}072 \text{ B} \times (0.25 \times 131{,}072 + 0.75 \times 2048) = 4.50$ GB. 17.2 GB에서 4.5 GB로 줄어 요청 여러 개를 동시에 받거나 더 긴 문서를 넣을 수 있다. 정확도는 retrieval head를 제대로 골랐는지에 달려 있다.
+
+</details>
+
+## 더 읽을거리
+
+- [MIT 6.5940 Fall 2026 코스 페이지](https://hanlab.mit.edu/courses/2026-fall-65940)
+- [Extending Context Window of Large Language Models via Positional Interpolation (Chen et al., 2023)](https://arxiv.org/abs/2306.15595)
+- [YaRN: Efficient Context Window Extension of Large Language Models (Peng et al., 2023)](https://arxiv.org/abs/2309.00071)
+- [Efficient Streaming Language Models with Attention Sinks (StreamingLLM, Xiao et al., 2023)](https://arxiv.org/abs/2309.17453)
+- [DuoAttention: Efficient Long-Context LLM Inference with Retrieval and Streaming Heads (Xiao et al., 2024)](https://arxiv.org/abs/2410.10819)
+- [Quest: Query-Aware Sparsity for Efficient Long-Context LLM Inference (Tang et al., 2024)](https://arxiv.org/abs/2406.10774)
+- [LongLoRA: Efficient Fine-tuning of Long-Context Large Language Models (Chen et al., 2023)](https://arxiv.org/abs/2309.12307)
+- [Mamba: Linear-Time Sequence Modeling with Selective State Spaces (Gu & Dao, 2023)](https://arxiv.org/abs/2312.00752)
