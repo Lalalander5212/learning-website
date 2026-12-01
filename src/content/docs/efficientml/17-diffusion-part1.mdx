@@ -1,0 +1,381 @@
+---
+title: "Lec 17. Diffusion Model (Part I)"
+description: "MIT 6.5940 Fall 2026 Lecture 17. forward noising의 닫힌 형태, reverse step의 평균을 유도해 noise 예측 loss가 나오는 과정, DDPM과 DDIM sampling, classifier-free guidance, latent diffusion과 U-Net/DiT backbone을 정리하고, 이미지 한 장의 생성 비용이 step 수 × CFG × network로 정해진다는 것을 계산하기"
+track: efficientml
+module: genai
+est: 40min
+prereq: [efficientml/16-vision-transformer]
+sidebar:
+  order: 17
+---
+import Quiz from '../../../components/Quiz.astro';
+import YouTube from '../../../components/YouTube.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<YouTube id="Vpztdp3O0cg" title="EfficientML.ai Lecture 17 - Diffusion Model (Part I) (MIT 6.5940 Fall 2026)" />
+
+<Aside type="note" title="이 레슨 쓰는 법">
+영상을 보고 아래 노트로 정리한 뒤 문제를 푼다. 노트는 강의를 옮겨 적은 것이 아니라 강의가 다루는 주제를 이 사이트의 다른 레슨과 이어서 다시 유도한 것이다. 슬라이드는 [코스 페이지](https://hanlab.mit.edu/courses/2026-fall-65940)에 있다.
+</Aside>
+
+## 왜 필요한가
+
+이미지, 비디오, 음성 생성의 주류는 diffusion model이다. LLM은 token을 하나씩 만들지만, diffusion은 순수한 noise에서 시작해 **같은 network를 수십 번 반복 실행**하며 조금씩 noise를 걷어 낸다. 그래서 이미지 한 장의 비용은 network 한 번의 비용에 step 수를 곱하고, classifier-free guidance를 쓰면 다시 2를 곱한 값이 된다. Part II(Lec 18)의 효율화 기법(적은 step으로 distillation, quantization, 병렬 추론)은 전부 이 곱셈의 한 항을 줄이는 것이다. 이 레슨에서는 그 곱셈이 어디서 나오는지, 즉 diffusion의 수학을 처음부터 유도한다.
+
+## 직관: 잉크 방울 되돌리기
+
+```text
+ forward (고정, 학습 없음): 깨끗한 이미지에 noise를 조금씩 1000번 더함
+   x0 ──► x1 ──► x2 ──► ... ──► x1000 ≈ 순수 Gaussian noise
+  (사진)                         (모래 화면)
+
+ reverse (학습): 각 단계에서 "지금 섞인 noise가 뭔지" 맞히는 network ε_θ(x_t, t)
+   x1000 ──► ... ──► x2 ──► x1 ──► x0
+   noise에서 시작해 예측한 noise를 조금씩 빼면 새 이미지가 나온다
+
+ 비용 = (network 1회) × (step 수) × (CFG면 2)
+```
+
+물에 떨어진 잉크가 퍼지는 과정(forward)은 쉽다. 퍼진 상태에서 원래 방울을 되돌리는 것(reverse)은 어렵지만, 아주 작은 시간 간격이면 한 걸음 되돌리기는 Gaussian으로 근사할 수 있다. 그 작은 걸음을 network가 배운다.
+
+## 정식 설명
+
+### 용어
+
+**Forward process (순방향 과정)**: 데이터 $x_0$에 정해진 schedule $\beta_t$로 Gaussian noise를 조금씩 더해 $x_T$를 거의 순수 noise로 만드는 고정된 Markov chain.
+*A fixed Markov chain that gradually adds Gaussian noise to data.*
+
+**Reverse process (역방향 과정)**: $x_T \sim \mathcal{N}(0, I)$에서 시작해 학습한 network로 noise를 조금씩 걷어 $x_0$를 만드는 과정. 생성(sampling)이 이것이다.
+
+**Noise schedule**: step별 noise 양 $\beta_1, \dots, \beta_T$. $\alpha_t = 1 - \beta_t$, $\bar\alpha_t = \prod_{s \le t} \alpha_s$.
+
+**SNR (Signal-to-Noise Ratio, 신호 대 잡음비)**: $x_t$에서 신호와 noise의 분산 비 $\bar\alpha_t / (1 - \bar\alpha_t)$.
+
+**DDPM**: noise 예측 loss로 학습하고, $T$ step(보통 1000)을 모두 밟아 확률적으로 sampling하는 방법.
+
+**DDIM**: 같은 학습된 network로, 중간 step을 건너뛰며 결정적으로 sampling하는 방법.
+
+**Classifier-free guidance (CFG)**: 조건 있는 예측과 조건 없는 예측의 차이를 키워 조건(텍스트)을 더 강하게 따르게 하는 방법.
+
+**Latent diffusion**: 이미지를 VAE로 작은 latent로 압축한 뒤 그 latent 공간에서 diffusion을 하는 방법(Stable Diffusion).
+
+### 1. Forward process와 닫힌 형태
+
+$$
+q(x_t \mid x_{t-1}) = \mathcal{N}\big(\sqrt{\alpha_t}\, x_{t-1},\; \beta_t I\big),\qquad
+x_t = \sqrt{\alpha_t}\, x_{t-1} + \sqrt{\beta_t}\, \epsilon_t
+$$
+
+신호를 $\sqrt{\alpha_t}$로 줄이고 noise를 더해 전체 분산을 1 근처로 유지한다. 두 step을 펼치면
+
+$$
+x_t = \sqrt{\alpha_t \alpha_{t-1}}\, x_{t-2} + \sqrt{\alpha_t \beta_{t-1}}\, \epsilon_{t-1} + \sqrt{\beta_t}\, \epsilon_t
+$$
+
+독립 Gaussian의 합은 분산이 더해지는 Gaussian이므로 noise 항의 분산은 $\alpha_t (1 - \alpha_{t-1}) + (1 - \alpha_t) = 1 - \alpha_t \alpha_{t-1}$. 귀납적으로
+
+$$
+\boxed{\;x_t = \sqrt{\bar\alpha_t}\, x_0 + \sqrt{1 - \bar\alpha_t}\, \epsilon,\qquad \epsilon \sim \mathcal{N}(0, I)\;}
+$$
+
+학습 때 1000 step을 시뮬레이션할 필요 없이 임의의 $t$를 뽑아 한 번에 $x_t$를 만들 수 있다.
+
+### 2. Reverse step과 noise 예측 loss
+
+$q(x_{t-1} \mid x_t)$는 모르지만, $x_0$를 알면 Bayes 정리로 Gaussian이 된다:
+
+$$
+q(x_{t-1} \mid x_t, x_0) = \mathcal{N}\big(\tilde\mu_t,\; \tilde\beta_t I\big),\quad
+\tilde\mu_t = \frac{\sqrt{\bar\alpha_{t-1}}\, \beta_t}{1 - \bar\alpha_t} x_0 + \frac{\sqrt{\alpha_t}\, (1 - \bar\alpha_{t-1})}{1 - \bar\alpha_t} x_t,\quad
+\tilde\beta_t = \frac{1 - \bar\alpha_{t-1}}{1 - \bar\alpha_t} \beta_t
+$$
+
+여기에 닫힌 형태에서 얻는 $x_0 = \big(x_t - \sqrt{1 - \bar\alpha_t}\, \epsilon\big) / \sqrt{\bar\alpha_t}$를 대입해 정리하면
+
+$$
+\tilde\mu_t = \frac{1}{\sqrt{\alpha_t}} \left( x_t - \frac{\beta_t}{\sqrt{1 - \bar\alpha_t}}\, \epsilon \right)
+$$
+
+평균을 정하는 데 모르는 것은 $\epsilon$뿐이다. 그래서 network $\epsilon_\theta(x_t, t)$가 $x_t$에 섞인 noise를 맞히도록 학습하면 된다. 변분 하한(ELBO)에서 가중치를 떼어 낸 단순한 loss가 실제로 잘 동작한다:
+
+$$
+\mathcal{L}_{\text{simple}} = \mathbb{E}_{x_0,\, t,\, \epsilon} \Big\lVert \epsilon - \epsilon_\theta\big(\sqrt{\bar\alpha_t}\, x_0 + \sqrt{1 - \bar\alpha_t}\, \epsilon,\; t\big) \Big\rVert^2
+$$
+
+학습 한 step: 데이터 $x_0$, 무작위 $t$, 무작위 $\epsilon$을 뽑아 $x_t$를 만들고 MSE regression을 한다. 최적의 $\epsilon_\theta$는 $\mathbb{E}[\epsilon \mid x_t]$이고, 이는 score $\nabla_{x} \log p(x_t)$와 $\epsilon_\theta = -\sqrt{1 - \bar\alpha_t}\, \nabla_x \log p(x_t)$로 연결된다. 즉 network는 "데이터가 더 많은 쪽"을 가리키는 방향을 배운다.
+
+### 3. DDPM sampling
+
+$x_T \sim \mathcal{N}(0, I)$에서 $t = T, \dots, 1$:
+
+$$
+x_{t-1} = \frac{1}{\sqrt{\alpha_t}} \left( x_t - \frac{\beta_t}{\sqrt{1 - \bar\alpha_t}}\, \epsilon_\theta(x_t, t) \right) + \sqrt{\tilde\beta_t}\, z,\quad z \sim \mathcal{N}(0, I)
+$$
+
+reverse step이 Gaussian이라는 근사는 $\beta_t$가 작을 때만 맞는다. 그래서 $T = 1000$ step이 필요하고, 이것이 비용 문제의 근원이다.
+
+### 4. DDIM: step 건너뛰기
+
+network는 $\epsilon$을 예측하므로 매 step에서 $x_0$의 추정을 얻을 수 있다:
+
+$$
+\hat x_0 = \frac{x_t - \sqrt{1 - \bar\alpha_t}\, \epsilon_\theta(x_t, t)}{\sqrt{\bar\alpha_t}}
+$$
+
+DDIM은 이 $\hat x_0$와 같은 $\epsilon_\theta$로, 원하는 이전 시점 $s$의 닫힌 형태를 그대로 다시 조립한다:
+
+$$
+x_s = \sqrt{\bar\alpha_s}\, \hat x_0 + \sqrt{1 - \bar\alpha_s}\, \epsilon_\theta(x_t, t)
+$$
+
+noise를 새로 뽑지 않으므로 결정적이고(같은 $x_T$면 같은 이미지), $s$가 $t - 1$일 필요가 없어 1000 step을 50 step 같은 부분 수열로 건너뛸 수 있다. 학습 loss가 $q(x_t \mid x_0)$의 **marginal**에만 의존해서, 같은 network를 다른 sampler로 써도 된다. 다만 step이 너무 적으면 $\hat x_0$ 자체가 여러 가능성의 **평균**이 되어 뭉개진다(코드의 2-step 결과).
+
+### 5. Conditioning과 classifier-free guidance
+
+텍스트 조건 $c$는 cross-attention(U-Net) 또는 token으로 넣는다(DiT). 학습 때 일정 확률(예: 10%)로 $c$를 빈 조건 $\varnothing$로 바꿔, 한 network가 조건 있는 예측과 없는 예측을 둘 다 배우게 한다. sampling 때
+
+$$
+\tilde\epsilon = \epsilon_\theta(x_t, \varnothing) + w \big( \epsilon_\theta(x_t, c) - \epsilon_\theta(x_t, \varnothing) \big)
+$$
+
+$w > 1$이면 조건 쪽으로 더 밀어 텍스트와 잘 맞고 선명해지는 대신 다양성이 준다(보통 $w$ = 5~8). 대가는 **step마다 network 2번**(batch 2)이다.
+
+### 6. Latent diffusion과 backbone
+
+512 × 512 × 3 픽셀에서 직접 diffusion하면 network가 너무 비싸다. latent diffusion은 VAE encoder로 공간을 $f = 8$배 줄인 $64 \times 64 \times 4$ latent에서 diffusion을 하고, 마지막에 VAE decoder로 한 번만 픽셀로 바꾼다. 숫자가 786,432개에서 16,384개로 48배 준다. VAE는 지각적으로 중요하지 않은 고주파 세부를 압축하고, diffusion은 의미 있는 구조에 집중한다.
+
+- **U-Net**: conv 기반 encoder-decoder에 skip connection, 저해상도 단계에 attention. Stable Diffusion 1.x, 2.x, SDXL.
+- **DiT (Diffusion Transformer)**: latent를 patch로 자른 ViT(16번 레슨). timestep과 조건은 adaLN(LayerNorm의 scale, shift를 조건에서 계산)으로 넣는다. 크기를 키울수록 잘 확장되어 SD3, FLUX, Sora류가 쓴다. 16번 레슨의 token 수 문제가 그대로 온다.
+
+## Worked example
+
+### 예제 1. Linear schedule의 SNR
+
+$\beta$가 $10^{-4}$에서 0.02까지 선형, $T = 1000$.
+
+| $t$ | $\bar\alpha_t$ | 신호 $\sqrt{\bar\alpha_t}$ | noise $\sqrt{1 - \bar\alpha_t}$ | SNR |
+|---|---|---|---|---|
+| 1 | 0.99990 | 0.9999 | 0.0100 | $1.0 \times 10^4$ |
+| 250 | 0.52409 | 0.7239 | 0.6899 | 1.10 |
+| 500 | 0.07859 | 0.2803 | 0.9599 | 0.085 |
+| 750 | 0.00335 | 0.0579 | 0.9983 | 0.0034 |
+| 1000 | 0.00004 | 0.0064 | 1.0000 | $4 \times 10^{-5}$ |
+
+$t = 250$ 근처에서 이미 신호와 noise가 비슷하고, 뒤쪽 절반은 거의 noise다. step을 줄이는 sampler는 이 구간을 크게 건너뛴다.
+
+### 예제 2. 닫힌 형태 확인
+
+$x_0 = 1.5$를 500 step 동안 한 걸음씩 noising하면(코드, 20만 개) 평균 0.4226, 표준편차 0.9606. 닫힌 형태는 평균 $\sqrt{0.07859} \times 1.5 = 0.4205$, 표준편차 $\sqrt{1 - 0.07859} = 0.9599$로 일치한다.
+
+### 예제 3. 이미지 한 장의 비용
+
+network 1회가 400 GFLOPs라고 가정(64 × 64 latent).
+
+| 설정 | network 호출 | 연산 |
+|---|---|---|
+| 50 step, CFG | 100 | 40.0 TFLOPs |
+| 25 step, CFG | 50 | 20.0 TFLOPs |
+| 4 step, CFG 없음 (distilled) | 4 | 1.6 TFLOPs |
+| 1 step | 1 | 0.4 TFLOPs |
+
+같은 network여도 sampler와 distillation에 따라 100배 차이가 난다. Part II의 주제다. LLM은 출력 token 수만큼 network를 실행하지만 diffusion은 출력 크기와 무관하게 step 수만큼 실행하고, 매번 이미지 전체를 처리한다는 차이가 있다.
+
+## 코드
+
+```python
+import numpy as np
+rng = np.random.default_rng(0)
+
+# DDPM linear schedule
+T = 1000
+beta = np.linspace(1e-4, 0.02, T)
+alpha = 1 - beta
+abar = np.cumprod(alpha)
+for t in (1, 250, 500, 750, 1000):
+    a = abar[t - 1]
+    print(f"t={t:4d}: alpha_bar={a:.5f}, signal scale sqrt={np.sqrt(a):.4f}, noise std={np.sqrt(1 - a):.4f}, SNR={a / (1 - a):.2e}")
+
+# 1) 한 step씩 noise를 더한 것과 닫힌 형태 x_t = sqrt(abar) x0 + sqrt(1-abar) eps 가 같은 분포인가
+x0 = 1.5 * np.ones(200_000)
+x = x0.copy()
+for t in range(500):
+    x = np.sqrt(alpha[t]) * x + np.sqrt(beta[t]) * rng.normal(size=x.shape)
+a = abar[499]
+print(f"\nstep-by-step t=500: mean {x.mean():.4f}, std {x.std():.4f} | "
+      f"closed form: mean {np.sqrt(a) * 1.5:.4f}, std {np.sqrt(1 - a):.4f}")
+
+# 2) 장난감 데이터: x0 ~ 0.5 N(-2, 0.1^2) + 0.5 N(2, 0.1^2). 이때 최적 noise 예측기 E[eps | x_t]를 식으로 구할 수 있다
+mus, s, w = np.array([-2.0, 2.0]), 0.1, np.array([0.5, 0.5])
+def eps_hat(xt, a):
+    var = a * s ** 2 + 1 - a                                   # x_t | 성분 k 의 분산
+    logp = np.log(w) - (xt[:, None] - np.sqrt(a) * mus) ** 2 / (2 * var)
+    r = np.exp(logp - logp.max(1, keepdims=True)); r /= r.sum(1, keepdims=True)
+    x0_k = mus + np.sqrt(a) * s ** 2 / var * (xt[:, None] - np.sqrt(a) * mus)
+    x0_hat = (r * x0_k).sum(1)                                 # E[x0 | x_t]
+    return (xt - np.sqrt(a) * x0_hat) / np.sqrt(1 - a)
+
+def ddpm(n):
+    x = rng.normal(size=n)
+    for t in range(T - 1, -1, -1):
+        e = eps_hat(x, abar[t])
+        mean = (x - beta[t] / np.sqrt(1 - abar[t]) * e) / np.sqrt(alpha[t])
+        if t > 0:
+            var = (1 - abar[t - 1]) / (1 - abar[t]) * beta[t]
+            x = mean + np.sqrt(var) * rng.normal(size=n)
+        else:
+            x = mean
+    return x
+
+def ddim(n, steps):
+    ts = np.linspace(T - 1, 0, steps).round().astype(int)
+    x = rng.normal(size=n)
+    for i, t in enumerate(ts):
+        e = eps_hat(x, abar[t])
+        x0_hat = (x - np.sqrt(1 - abar[t]) * e) / np.sqrt(abar[t])
+        a_prev = abar[ts[i + 1]] if i + 1 < len(ts) else 1.0
+        x = np.sqrt(a_prev) * x0_hat + np.sqrt(1 - a_prev) * e  # 결정적 update
+    return x
+
+def report(name, x):
+    near = np.abs(np.abs(x) - 2) < 0.3
+    print(f"{name:22s}: fraction near +-2 = {near.mean():.3f}, right mode share = {(x > 0).mean():.3f}, "
+          f"mean |x| = {np.abs(x).mean():.3f}")
+print()
+report("DDPM 1000 steps", ddpm(20000))
+for k in (50, 10, 4, 2):
+    report(f"DDIM {k} steps", ddim(20000, k))
+
+# 3) 한 장 생성 비용: (network 1회 비용) x steps x (CFG면 2)
+net_gflops = 400                                            # 가정: latent 64x64에서 network 1회
+for steps, cfg in [(50, True), (25, True), (4, False), (1, False)]:
+    print(f"{steps:3d} steps, CFG={cfg!s:5s}: {net_gflops * steps * (2 if cfg else 1) / 1000:5.1f} TFLOPs per image")
+print(f"latent f=8, 4 ch for 512x512x3: {512 * 512 * 3:,} -> {64 * 64 * 4:,} numbers ({512 * 512 * 3 / (64 * 64 * 4):.0f}x fewer)")
+```
+
+```text
+t=   1: alpha_bar=0.99990, signal scale sqrt=0.9999, noise std=0.0100, SNR=1.00e+04
+t= 250: alpha_bar=0.52409, signal scale sqrt=0.7239, noise std=0.6899, SNR=1.10e+00
+t= 500: alpha_bar=0.07859, signal scale sqrt=0.2803, noise std=0.9599, SNR=8.53e-02
+t= 750: alpha_bar=0.00335, signal scale sqrt=0.0579, noise std=0.9983, SNR=3.36e-03
+t=1000: alpha_bar=0.00004, signal scale sqrt=0.0064, noise std=1.0000, SNR=4.04e-05
+
+step-by-step t=500: mean 0.4226, std 0.9606 | closed form: mean 0.4205, std 0.9599
+
+DDPM 1000 steps       : fraction near +-2 = 0.997, right mode share = 0.507, mean |x| = 2.001
+DDIM 50 steps         : fraction near +-2 = 0.999, right mode share = 0.502, mean |x| = 1.996
+DDIM 10 steps         : fraction near +-2 = 0.991, right mode share = 0.502, mean |x| = 1.977
+DDIM 4 steps          : fraction near +-2 = 0.458, right mode share = 0.497, mean |x| = 1.411
+DDIM 2 steps          : fraction near +-2 = 0.000, right mode share = 0.496, mean |x| = 0.046
+ 50 steps, CFG=True :  40.0 TFLOPs per image
+ 25 steps, CFG=True :  20.0 TFLOPs per image
+  4 steps, CFG=False:   1.6 TFLOPs per image
+  1 steps, CFG=False:   0.4 TFLOPs per image
+latent f=8, 4 ch for 512x512x3: 786,432 -> 16,384 numbers (48x fewer)
+```
+
+볼 포인트:
+- 학습된 network 대신, 데이터가 두 Gaussian의 mixture일 때 **최적의** noise 예측기 $\mathbb{E}[\epsilon \mid x_t]$를 식으로 직접 계산해 썼다. 그래서 차이는 오직 sampler에서 온다.
+- DDPM 1000 step과 DDIM 50 step은 거의 같은 분포를 낸다(두 mode에 반반, $\lvert x \rvert \approx 2$). DDIM 10 step도 괜찮다.
+- DDIM 4 step에서는 절반 가까이가 두 mode 사이에 떨어지고, 2 step에서는 거의 모든 sample이 0 근처로 뭉친다. 첫 step의 $\hat x_0$가 두 mode의 평균(0)이 되기 때문이다. 실제 이미지에서는 흐릿한 평균 이미지로 나타난다. 적은 step에서 이 문제를 푸는 것이 Part II의 distillation이다.
+
+## 흔한 오해
+
+<Aside type="caution" title="network가 한 번에 깨끗한 이미지를 만든다?">
+network는 매 step에서 지금 섞인 noise를 예측할 뿐이고, sampler가 그 예측으로 조금씩 이동한다. 한 번에 x0를 예측하면 여러 가능한 이미지의 평균이 나와 흐릿하다. 그래서 수십 step을 반복하고, 이를 몇 step으로 줄이려면 distillation 같은 추가 학습이 필요하다.
+</Aside>
+
+<Aside type="caution" title="DDIM을 쓰려면 모델을 다시 학습해야 한다?">
+DDIM은 같은 noise 예측 network를 쓰는 다른 sampler다. 학습 loss가 x_t의 marginal 분포에만 의존하기 때문에 DDPM으로 학습한 모델을 그대로 DDIM, DPM-Solver 같은 빠른 sampler로 돌릴 수 있다.
+</Aside>
+
+<Aside type="caution" title="CFG 가중치 w를 크게 할수록 품질이 좋아진다?">
+w를 키우면 텍스트와의 일치도와 선명도가 오르지만 다양성이 줄고, 너무 크면 색이 과포화되고 부자연스러워진다. 또 CFG는 step마다 network를 두 번 실행하므로 w와 무관하게 비용이 2배다. guidance를 network 안에 distill해서 한 번만 실행하게 하는 기법도 있다.
+</Aside>
+
+<Aside type="caution" title="latent diffusion은 해상도를 낮춘 이미지를 생성하는 것이다?">
+latent는 저해상도 이미지가 아니라 VAE가 학습한 압축 표현이다(64 × 64 × 4). decoder가 이를 512 × 512 × 3의 세밀한 이미지로 복원한다. diffusion은 압축 공간에서 구조를 만들고, 세부 질감은 VAE가 맡는다.
+</Aside>
+
+## Efficient ML 연결
+
+- **Part II (Lec 18)**: 비용 = network × step × CFG에서 step을 줄이는 distillation(consistency model, few-step 생성), network를 줄이는 quantization(W4A4, outlier를 low-rank 가지로 흡수하는 SVDQuant), 고해상도에서 여러 GPU로 나누는 병렬 추론(patch 병렬), step 간에 바뀌지 않는 부분을 재사용하는 caching이 나온다.
+- **16번 레슨**: DiT는 latent patch에 대한 ViT라, 고해상도 생성에서 token 수가 늘어나는 문제와 그 해법(linear attention, token pruning)이 그대로 적용된다. 게다가 매 step 반복된다.
+- **13번 레슨**: diffusion은 step마다 큰 activation 전체를 처리하는 compute-bound 연산이라, weight-only(W4A16)보다 W8A8, W4A4처럼 activation까지 양자화해야 빨라진다. LLM decode와 반대다.
+- **Edge 생성**: 휴대폰에서 이미지를 만들려면 latent 압축, 적은 step, 작은 network, INT8/INT4를 모두 곱해야 초 단위가 된다.
+
+## 체크 퀴즈
+
+<Quiz
+  q="alpha_bar_t = 0.36, x0 = 1.0, 뽑은 noise eps = 0.5일 때 forward 닫힌 형태로 만든 x_t는?"
+  options={['0.68', '0.92', '1.0', '1.4']}
+  answer={2}
+  explain="x_t = sqrt(0.36) × 1.0 + sqrt(1 - 0.36) × 0.5 = 0.6 + 0.8 × 0.5 = 1.0. 0.68은 제곱근 없이 alpha_bar와 1 - alpha_bar를 그대로 곱한 값, 0.92는 noise 쪽만 제곱근을 빼먹은 값, 1.4는 x0를 줄이지 않고 그대로 더한 값이다."
+/>
+
+<Quiz
+  q="1024 × 1024 × 3 이미지를 공간 축소율 f = 8, latent channel 4인 VAE로 압축하면 diffusion이 다루는 숫자 개수는 몇 분의 1이 되나?"
+  options={['64분의 1', '8분의 1', '192분의 1', '48분의 1']}
+  answer={3}
+  explain="latent는 128 × 128 × 4 = 65,536개, 원래는 3,145,728개라 48분의 1. 64분의 1은 channel 변화(3에서 4)를 빼고 공간만 본 값, 8분의 1은 한 변만 본 값, 192분의 1은 latent channel을 1로 보고 3 × 64로 계산한 값이다."
+/>
+
+<Quiz
+  q="classifier-free guidance를 켜고 DDIM 30 step으로 이미지 한 장을 만든다. network(denoiser) 실행 횟수는? (batch로 묶어도 한 번씩 센다)"
+  options={['30', '60', '31', '900']}
+  answer={1}
+  explain="CFG는 step마다 조건 있는 예측과 조건 없는 예측 두 번이 필요하므로 30 × 2 = 60. 30은 CFG를 빼먹은 값이다. 둘을 batch 2로 묶어 실행해도 연산량은 2배다."
+/>
+
+<Quiz
+  q="DDPM loss로 학습한 같은 network를 DDIM으로 50 step만 밟아 sampling할 수 있는 이유로 가장 알맞은 것은?"
+  options={['학습 loss가 q(x_t | x0)라는 marginal에만 의존하므로, 같은 marginal을 갖는 다른 생성 과정(step을 건너뛰는 결정적 update)에도 같은 noise 예측기를 쓸 수 있기 때문', 'DDIM은 network를 50번 학습시키기 때문', 'DDPM은 원래 50 step으로 학습하기 때문', 'DDIM은 noise를 예측하지 않고 이미지를 직접 예측하는 별도 network를 쓰기 때문']}
+  answer={0}
+  explain="noise 예측 loss는 x_t = sqrt(alpha_bar) x0 + sqrt(1 - alpha_bar) eps라는 marginal만 쓴다. DDIM은 매 step에서 x0 추정과 같은 eps 예측으로 원하는 이전 시점의 marginal을 다시 조립하므로 추가 학습 없이 step을 건너뛸 수 있다. DDPM은 보통 1000 step으로 학습한다."
+/>
+
+## 서술형
+
+### 문제. Reverse step 한 번 손으로 밟기
+
+어떤 step $t$에서 $\beta_t = 0.02$ ($\alpha_t = 0.98$), $\bar\alpha_t = 0.5$이다. 그러면 $\bar\alpha_{t-1} = \bar\alpha_t / \alpha_t$. 현재 $x_t = 1.2$이고 network가 $\epsilon_\theta = 0.4$를 예측했다.
+
+(a) $\bar\alpha_{t-1}$과 network가 암시하는 $\hat x_0$를 구하라.
+
+(b) DDPM reverse step의 평균 $\tilde\mu_t$와 분산 $\tilde\beta_t$를 구하라. 실제 $x_{t-1}$은 어떻게 정해지나?
+
+(c) 같은 예측으로 DDIM update를 해서 $x_{t-1}$을 구하라. (b)의 평균과 비교하라.
+
+(d) DDIM으로 바로 $\bar\alpha_s = 0.9$인 시점까지 건너뛰면 $x_s$는? 이렇게 크게 건너뛸 때 생길 수 있는 문제는?
+
+<details>
+<summary>풀이 보기</summary>
+
+**(a)** $\bar\alpha_{t-1} = 0.5 / 0.98 = 0.5102$.
+
+$\hat x_0 = \dfrac{1.2 - \sqrt{0.5} \times 0.4}{\sqrt{0.5}} = \dfrac{1.2 - 0.2828}{0.7071} = 1.2971$.
+
+**(b)** $\tilde\mu_t = \dfrac{1}{\sqrt{0.98}} \left( 1.2 - \dfrac{0.02}{\sqrt{0.5}} \times 0.4 \right) = \dfrac{1.2 - 0.01131}{0.98995} = 1.2008$.
+
+$\tilde\beta_t = \dfrac{1 - 0.5102}{1 - 0.5} \times 0.02 = 0.01959$ (표준편차 0.140).
+
+$x_{t-1} = 1.2008 + 0.140\, z$, $z \sim \mathcal{N}(0, 1)$. 평균은 거의 움직이지 않고 매 step 새 noise가 들어간다. 이 작은 걸음을 1000번 반복한다.
+
+**(c)** $x_{t-1} = \sqrt{0.5102} \times 1.2971 + \sqrt{0.4898} \times 0.4 = 0.9265 + 0.2799 = 1.2064$.
+
+DDPM 평균(1.2008)과 비슷하지만 random 항이 없다. 같은 $x_T$에서 시작하면 항상 같은 결과가 나온다.
+
+**(d)** $x_s = \sqrt{0.9} \times 1.2971 + \sqrt{0.1} \times 0.4 = 1.2305 + 0.1265 = 1.3570$.
+
+한 번에 SNR 1에서 9까지 간다. 문제는 $\hat x_0$가 지금 $x_t$에서 본 **평균적인** 추정이라는 점이다. 큰 noise 수준에서는 이 추정이 여러 가능한 이미지의 평균이라, 크게 건너뛰면 그 평균(흐릿한 이미지) 쪽으로 확정되어 버린다. 코드의 DDIM 2 step에서 sample이 두 mode 사이 0 근처로 모인 것이 같은 현상이다. 적은 step에서 이를 막으려면 고차 solver(DPM-Solver)나 few-step distillation이 필요하다.
+
+</details>
+
+## 더 읽을거리
+
+- [MIT 6.5940 Fall 2026 코스 페이지](https://hanlab.mit.edu/courses/2026-fall-65940)
+- [Denoising Diffusion Probabilistic Models (DDPM, Ho et al., 2020)](https://arxiv.org/abs/2006.11239)
+- [Denoising Diffusion Implicit Models (DDIM, Song et al., 2020)](https://arxiv.org/abs/2010.02502)
+- [Score-Based Generative Modeling through Stochastic Differential Equations (Song et al., 2020)](https://arxiv.org/abs/2011.13456)
+- [Classifier-Free Diffusion Guidance (Ho & Salimans, 2022)](https://arxiv.org/abs/2207.12598)
+- [High-Resolution Image Synthesis with Latent Diffusion Models (Rombach et al., 2021)](https://arxiv.org/abs/2112.10752)
+- [Scalable Diffusion Models with Transformers (DiT, Peebles & Xie, 2022)](https://arxiv.org/abs/2212.09748)
