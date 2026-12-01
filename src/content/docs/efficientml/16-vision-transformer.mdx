@@ -1,0 +1,386 @@
+---
+title: "Lec 16. Vision Transformer"
+description: "MIT 6.5940 Fall 2026 Lecture 16. 이미지를 patch token으로 바꾸는 ViT를 유도하고, 해상도가 오르면 global attention이 해상도의 4제곱으로 늘어나는 문제를 window attention(Swin), ReLU linear attention(EfficientViT), sparse/token pruning으로 푸는 방법과 MAE, CLIP 같은 학습 방법을 계산으로 정리하기"
+track: efficientml
+module: genai
+est: 40min
+prereq: [efficientml/12-transformer-and-llm, efficientml/15-long-context-llm]
+sidebar:
+  order: 16
+---
+import Quiz from '../../../components/Quiz.astro';
+import YouTube from '../../../components/YouTube.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<YouTube id="6nVaH8cZDqU" title="EfficientML.ai Lecture 16 - Vision Transformer (MIT 6.5940 Fall 2026)" />
+
+<Aside type="note" title="이 레슨 쓰는 법">
+영상을 보고 아래 노트로 정리한 뒤 문제를 푼다. 노트는 강의를 옮겨 적은 것이 아니라 강의가 다루는 주제를 이 사이트의 다른 레슨과 이어서 다시 유도한 것이다. 슬라이드는 [코스 페이지](https://hanlab.mit.edu/courses/2026-fall-65940)에 있다.
+</Aside>
+
+## 왜 필요한가
+
+12번 레슨의 Transformer는 token sequence를 받는다. 이미지를 token으로 바꾸면 같은 구조를 vision에 쓸 수 있고, 데이터가 충분하면 CNN보다 잘 확장된다. 그래서 multimodal LLM의 vision encoder, 이미지 생성(diffusion, 다음 강의)의 backbone이 대부분 ViT다. 문제는 해상도다. token 수는 해상도의 제곱, global attention은 token 수의 제곱이라 **해상도의 4제곱**으로 늘어난다. 자율주행, segmentation처럼 고해상도가 필요한 edge 응용에서 이것이 병목이다. 15번 레슨의 long context 문제가 이미지에서 다시 나오는 셈이다.
+
+## 직관: 사진을 타일로 자르기
+
+```text
+ 224 × 224 이미지                    patch 16 × 16 → 14 × 14 = 196개 타일
+ ┌──────────────┐                   ┌──┬──┬──┬── ... ┐
+ │              │   ──patchify──►   │t1│t2│t3│      │   각 타일 = 16·16·3 = 768개 숫자
+ │              │                   ├──┼──┼──┼──    │   → linear로 d차원 token
+ └──────────────┘                   └──┴──┴──┴── ... ┘
+
+ [CLS] t1 t2 ... t196  + position embedding ──► Transformer encoder × L ──► [CLS]로 분류
+
+ 해상도 2배 → token 4배 → global attention 16배
+ window attention : 7×7 타일 묶음 안에서만 attention      → token 수에 선형
+ linear attention : (QK^T)V 대신 Q(K^T V)                → token 수에 선형
+```
+
+## 정식 설명
+
+### 용어
+
+**Patch (패치)**: 이미지를 $P \times P$ 크기로 겹치지 않게 자른 조각. ViT의 token 하나가 된다.
+
+**Patch embedding**: patch를 펴서($P^2 C$차원) linear로 $d$차원 token을 만드는 층. kernel $P$, stride $P$인 conv와 같다.
+*A linear projection of flattened patches, equivalent to a convolution with kernel size and stride P.*
+
+**[CLS] token**: sequence 맨 앞에 붙이는 학습 가능한 token. 마지막 layer에서 이 token의 출력으로 분류한다.
+
+**Inductive bias (귀납적 편향)**: 모델 구조가 미리 가정하는 성질. CNN은 locality와 translation equivariance를 가정하고, ViT는 거의 가정하지 않아 데이터가 더 많이 필요하다.
+
+**Window attention**: feature map을 $M \times M$ window로 나누고 window 안에서만 attention하는 방식(Swin Transformer).
+
+**Shifted window**: 다음 layer에서 window 경계를 $M/2$칸 옮겨 이웃 window끼리 정보를 섞는 방식.
+
+**Token pruning / merging**: 덜 중요한 token을 버리거나 비슷한 token을 합쳐 token 수를 줄이는 방법.
+
+**MAE (Masked Autoencoder)**: patch의 대부분(75%)을 가리고 보이는 patch만 encoder에 넣어, 가려진 patch의 픽셀을 복원하도록 학습하는 self-supervised 방법.
+*Self-supervised pretraining that reconstructs masked patches while the encoder sees only visible ones.*
+
+**CLIP**: 이미지와 텍스트 짝을 같은 embedding 공간에서 가깝게, 짝이 아닌 것은 멀게 학습하는 contrastive 방법.
+
+### 1. ViT
+
+이미지 $H \times W \times C$를 patch $P$로 자르면 token $N = HW / P^2$개. patch $x_p \in \mathbb{R}^{P^2 C}$마다
+
+$$
+z_0 = \big[x_{\text{cls}};\; x_1 E;\; \dots;\; x_N E\big] + E_{\text{pos}},\qquad E \in \mathbb{R}^{P^2 C \times d}
+$$
+
+이후는 12번 레슨의 Transformer encoder(양방향 attention, mask 없음)를 $L$번 쌓는다. ViT는 pre-norm LayerNorm, GELU MLP(hidden $4d$)를 쓴다. 마지막 [CLS] 출력에 linear head를 붙여 분류한다.
+
+$xE$가 stride $P$ conv라는 것은 정의를 보면 바로 나온다. conv의 출력 위치 $(i, j)$는 입력의 $P \times P \times C$ 영역과 kernel의 내적이고, stride가 $P$라 영역이 겹치지 않는다. 이것이 patch를 펴서 $E$를 곱한 것과 같다.
+
+**데이터 요구.** CNN은 locality와 translation equivariance라는 inductive bias가 있어 ImageNet-1K(130만 장)만으로도 잘 학습된다. ViT는 이 가정이 없어 ImageNet-1K만으로는 비슷한 크기의 ResNet보다 못하고, JFT-300M처럼 큰 데이터로 pretraining하면 앞선다. DeiT는 강한 augmentation과 CNN teacher로부터의 distillation(09번 레슨)으로 ImageNet-1K만으로 학습되게 했다.
+
+### 2. 해상도와 연산
+
+layer 하나의 FLOPs (token $N$, 차원 $d$, MAC = 2 FLOPs):
+
+$$
+\underbrace{24 N d^2}_{\text{QKV, O: } 4d^2,\; \text{MLP: } 8d^2}
+\;+\;
+\underbrace{4 N^2 d}_{QK^\top,\; PV}
+$$
+
+해상도 $R$에서 $N = (R/P)^2$이므로 linear 항은 $R^2$, attention 항은 $R^4$에 비례한다. 224px(196 token)에서는 attention이 linear의 약 3%지만, 1024px(4096 token)에서는 비슷해지고 2048px에서는 3.5배가 된다.
+
+### 3. Window attention과 shifted window (Swin)
+
+$M \times M$ window 안에서만 attention하면 token마다 $M^2$개만 보므로 attention 항이
+
+$$
+4 N M^2 d
+$$
+
+로 $N$에 선형이 된다. 이것은 block-diagonal mask를 씌운 global attention과 같다(코드에서 확인). 대신 window 사이에 정보가 오가지 않으므로, 다음 layer에서 window를 $M/2$칸 밀어(shift) 경계를 가로지르게 한다. 두 layer를 지나면 이웃 window의 정보가 섞이고, 층이 쌓일수록 receptive field가 커진다. Swin은 여기에 단계마다 patch를 합쳐(patch merging) 해상도를 줄이고 channel을 늘리는 **계층 구조**를 더해 CNN처럼 multi-scale feature를 만든다. detection, segmentation backbone으로 쓰기 좋다.
+
+### 4. ReLU linear attention (EfficientViT)
+
+softmax는 $\exp(q \cdot k)$를 행마다 정규화하므로 $QK^\top$ ($N \times N$)를 먼저 만들어야 한다. 이를 $\text{ReLU}(q)^\top \text{ReLU}(k)$로 바꾸면 결합 순서를 바꿀 수 있다:
+
+$$
+o_i = \frac{\sum_j \big(\phi(q_i)^\top \phi(k_j)\big) v_j}{\sum_j \phi(q_i)^\top \phi(k_j)}
+= \frac{\phi(q_i)^\top \Big(\sum_j \phi(k_j) v_j^\top\Big)}{\phi(q_i)^\top \Big(\sum_j \phi(k_j)\Big)},\qquad \phi = \text{ReLU}
+$$
+
+괄호 안($d_h \times d_h$ 행렬과 $d_h$ 벡터)은 모든 $i$가 공유하므로 한 번만 계산한다. 연산이 $O(N d_h^2)$, head 전체로 $4 N d\, d_h$ FLOPs다. 15번 레슨(#7-transformer를-넘어서-linear-attention과-ssm)의 causal linear attention과 같은 식인데, vision은 mask가 없어 합을 한 번에 구한다. softmax보다 attention이 덜 날카로워(local 정보를 잘 못 잡음) EfficientViT는 작은 depthwise conv로 주변 token을 모은 multi-scale token을 같이 써서 보완한다. 하드웨어 친화적(softmax 없음, 행렬곱 위주)이라 edge GPU에서 실제 latency가 줄어든다.
+
+### 5. Token 수 줄이기
+
+- **Token pruning**: [CLS]에 대한 attention 점수가 낮은 token을 layer가 지날수록 버린다. 분류처럼 출력이 하나인 작업에 좋다.
+- **Token merging (ToMe)**: 비슷한 token(key 유사도 기준)을 합쳐 평균낸다. 학습 없이 붙여도 정확도 손실이 작다.
+- **Sparse window activation (SparseViT)**: 고해상도 dense prediction에서 activation norm이 작은 window를 건너뛴다. window 단위라 하드웨어에서 실제로 빨라진다. 03, 04번 레슨의 pruning이 weight가 아니라 **activation(token)**에 적용된 것이다.
+
+### 6. 학습 방법: MAE와 CLIP
+
+**MAE.** patch의 75%를 무작위로 가리고 **보이는 25%만** encoder에 넣는다. 가벼운 decoder가 mask token을 포함한 전체 sequence로 가려진 patch의 픽셀을 복원한다(가려진 patch에만 MSE loss). encoder의 linear 연산은 25%, attention은 $(1/4)^2 = 1/16$로 줄어 pretraining이 3배 이상 빠르다. 이미지는 이웃 patch끼리 중복이 커서, 많이 가려야 단순 보간으로 풀 수 없는 의미 있는 과제가 된다(BERT의 15%와 대조).
+
+**CLIP.** batch $B$의 이미지 embedding $u_i$, 텍스트 embedding $w_i$(모두 정규화)로 $s_{ij} = u_i^\top w_j / \tau$를 만들고, 행 방향(이미지 → 텍스트)과 열 방향 cross-entropy의 평균을 loss로 쓴다:
+
+$$
+\mathcal{L} = \frac{1}{2B} \sum_{i} \left[ -\log \frac{e^{s_{ii}}}{\sum_j e^{s_{ij}}} - \log \frac{e^{s_{ii}}}{\sum_j e^{s_{ji}}} \right]
+$$
+
+batch 안의 다른 짝이 negative가 된다. 학습한 이미지 encoder(ViT)는 multimodal LLM의 vision tower로, 텍스트 encoder는 zero-shot 분류에 쓰인다.
+
+## Worked example
+
+### 예제 1. ViT-B/16 파라미터 수
+
+$d = 768$, $L = 12$, MLP hidden 3072, 224px, patch 16, 1000 class. bias와 LayerNorm 포함.
+
+| 항목 | 식 | 값 |
+|---|---|---|
+| attention | $4(d^2 + d)$ | 2,362,368 |
+| MLP | $d \cdot 3072 + 3072 + 3072 \cdot d + d$ | 4,722,432 |
+| LayerNorm 2개 | $4d$ | 3,072 |
+| layer 하나 | | 7,087,872 |
+| 12 layers | | 85,054,464 |
+| patch embedding | $16 \cdot 16 \cdot 3 \cdot 768 + 768$ | 590,592 |
+| position embedding | $197 \times 768$ | 151,296 |
+| [CLS], 마지막 LN, head | $768 + 1536 + 768{,}000 + 1000$ | 771,304 |
+| **합** | | **86,567,656** |
+
+token은 $14 \times 14 + 1 = 197$개. 파라미터는 해상도와 무관하지만 position embedding은 token 수에 묶여 있어, 해상도를 바꾸면 2D로 보간해서 쓴다.
+
+### 예제 2. 해상도별 layer 하나의 GFLOPs
+
+$d = 768$, patch 16, window $7 \times 7$, linear attention $d_h = 64$.
+
+| 해상도 | token | linear | global attn | window attn | linear attn |
+|---|---|---|---|---|---|
+| 224 | 196 | 2.8 | 0.1 | 0.03 | 0.04 |
+| 512 | 1,024 | 14.5 | 3.2 | 0.15 | 0.20 |
+| 1024 | 4,096 | 58.0 | 51.5 | 0.62 | 0.81 |
+| 2048 | 16,384 | 231.9 | 824.6 | 2.47 | 3.22 |
+
+224 → 2048(9.1배)에서 linear는 약 83배, global attention은 약 7,000배 늘었다. window와 linear attention은 linear처럼 약 83배만 는다.
+
+### 예제 3. MAE의 encoder 비용
+
+196 patch, mask 75% → encoder token 49개.
+
+- linear 항: $49 / 196 = 1/4$
+- attention 항: $(49 / 196)^2 = 1/16$
+
+224px에서는 linear가 대부분이라 encoder 전체로 약 4배 싸진다. mask token을 encoder에 넣지 않는 것이 핵심이다(BERT처럼 [MASK]를 넣으면 비용이 그대로다).
+
+## 코드
+
+```python
+import numpy as np
+rng = np.random.default_rng(0)
+
+# 1) Patch embedding = kernel P, stride P인 conv = (patch를 펴서) linear
+H = W = 32; C = 3; P = 8; D = 16
+img = rng.normal(size=(H, W, C))
+Wp = rng.normal(size=(P, P, C, D))
+patches = img.reshape(H // P, P, W // P, P, C).transpose(0, 2, 1, 3, 4).reshape(-1, P * P * C)
+tok_linear = patches @ Wp.reshape(-1, D)
+tok_conv = np.array([[np.einsum('ijc,ijcd->d', img[i:i+P, j:j+P], Wp)
+                      for j in range(0, W, P)] for i in range(0, H, P)]).reshape(-1, D)
+print(f"patchify: {H}x{W}x{C} image, patch {P} -> {patches.shape[0]} tokens of dim {D}; "
+      f"linear == stride-{P} conv: {np.allclose(tok_linear, tok_conv)}")
+
+# 2) ViT-B/16 파라미터 수 (bias, LayerNorm 포함)
+d, L, mlp, P, C, n_cls = 768, 12, 3072, 16, 3, 1000
+attn = 4 * (d * d + d)
+ffn = d * mlp + mlp + mlp * d + d
+ln = 2 * 2 * d
+layer = attn + ffn + ln
+patch_emb = P * P * C * d + d
+tokens = (224 // P) ** 2 + 1                       # 196 patch + [CLS]
+pos = tokens * d
+total = L * layer + patch_emb + pos + d + 2 * d + d * n_cls + n_cls   # cls token, final LN, head
+print(f"\nViT-B/16: per layer {layer:,}, total {total:,} ({total / 1e6:.1f}M), tokens at 224px = {tokens}")
+
+# 3) 해상도에 따른 layer 하나의 FLOPs (d = 768, head dim 64): linear vs attention 종류별
+def flops(res, P=16, d=768, dh=64, M=7):
+    N = (res // P) ** 2
+    lin = 24 * N * d * d                            # QKV, O (4d^2) + MLP (8d^2), MAC 2 FLOPs
+    glob = 4 * N * N * d                            # QK^T, PV
+    win = 4 * N * (M * M) * d                       # 7x7 window 안에서만
+    linear_att = 4 * N * d * dh                     # phi(K)^T V 와 phi(Q)(.) , head마다 dh x dh
+    return N, lin, glob, win, linear_att
+print("\n res   tokens | linear  global-attn  window-attn  linear-attn  (GFLOPs per layer)")
+for res in (224, 512, 1024, 2048):
+    N, lin, g, w, la = flops(res)
+    print(f"{res:5d} {N:7,} | {lin / 1e9:6.1f} {g / 1e9:11.1f} {w / 1e9:12.2f} {la / 1e9:12.2f}")
+
+# 4) Window attention = block-diagonal mask를 씌운 global attention
+def softmax(z):
+    z = z - z.max(-1, keepdims=True); e = np.exp(z); return e / e.sum(-1, keepdims=True)
+Hs = Ws = 8; M = 4; dh = 8
+X = rng.normal(size=(Hs, Ws, dh))
+Q, K, V = (X @ rng.normal(size=(dh, dh)) for _ in range(3))
+def windows(T):                                    # (H, W, d) -> (n_win, M*M, d)
+    return T.reshape(Hs // M, M, Ws // M, M, dh).transpose(0, 2, 1, 3, 4).reshape(-1, M * M, dh)
+q, k, v = windows(Q), windows(K), windows(V)
+out_win = softmax(q @ k.transpose(0, 2, 1) / np.sqrt(dh)) @ v
+win_id = windows(np.arange(Hs * Ws).reshape(Hs, Ws, 1).repeat(dh, -1))[:, :, 0]
+order = win_id.reshape(-1)                         # window 순서로 나열한 token index
+Qf, Kf, Vf = (T.reshape(-1, dh)[order] for T in (Q, K, V))
+block = np.kron(np.eye(win_id.shape[0]), np.ones((M * M, M * M)))
+out_glob = softmax(Qf @ Kf.T / np.sqrt(dh) + np.where(block > 0, 0, -np.inf)) @ Vf
+print(f"\nwindow attention == masked global attention: {np.allclose(out_win.reshape(-1, dh), out_glob)}")
+wid = (np.arange(Hs)[:, None] // M) * (Ws // M) + np.arange(Ws)[None, :] // M   # 원래 window 번호
+shifted = np.roll(wid, shift=(-(M // 2), -(M // 2)), axis=(0, 1))                 # M/2 칸 밀기
+print("original windows:\n", wid)
+print("first shifted window mixes original windows:", sorted(set(shifted[:M, :M].reshape(-1).tolist())))
+
+# 5) ReLU linear attention (EfficientViT): (relu(Q) relu(K)^T) V 를 relu(Q) (relu(K)^T V)로
+N, dh = 1024, 16
+Q, K, V = (rng.normal(size=(N, dh)) for _ in range(3))
+rq, rk = np.maximum(Q, 0), np.maximum(K, 0)
+quad = (rq @ rk.T) @ V / (rq @ rk.T).sum(1, keepdims=True)          # N x N 행렬을 만듦
+lin = rq @ (rk.T @ V) / (rq @ rk.sum(0))[:, None]                    # dh x dh 행렬만 만듦
+print(f"\nReLU linear attention: quadratic == linear form: {np.allclose(quad, lin)}; "
+      f"intermediate {N}x{N}={N * N:,} vs {dh}x{dh}={dh * dh}")
+
+# 6) CLIP식 contrastive loss (batch 4): 이미지 i와 텍스트 i가 짝
+img_emb = rng.normal(size=(4, 8)); txt_emb = img_emb + 0.3 * rng.normal(size=(4, 8))
+norm = lambda x: x / np.linalg.norm(x, axis=1, keepdims=True)
+logits = norm(img_emb) @ norm(txt_emb).T / 0.07                        # temperature 0.07
+ce = lambda lg: -np.mean(np.log(softmax(lg)[np.arange(4), np.arange(4)]))
+print(f"CLIP loss (image->text, text->image avg): {(ce(logits) + ce(logits.T)) / 2:.4f}, "
+      f"correct pairs on diagonal: {np.all(logits.argmax(1) == np.arange(4))}")
+```
+
+```text
+patchify: 32x32x3 image, patch 8 -> 16 tokens of dim 16; linear == stride-8 conv: True
+
+ViT-B/16: per layer 7,087,872, total 86,567,656 (86.6M), tokens at 224px = 197
+
+ res   tokens | linear  global-attn  window-attn  linear-attn  (GFLOPs per layer)
+  224     196 |    2.8         0.1         0.03         0.04
+  512   1,024 |   14.5         3.2         0.15         0.20
+ 1024   4,096 |   58.0        51.5         0.62         0.81
+ 2048  16,384 |  231.9       824.6         2.47         3.22
+
+window attention == masked global attention: True
+original windows:
+ [[0 0 0 0 1 1 1 1]
+ [0 0 0 0 1 1 1 1]
+ [0 0 0 0 1 1 1 1]
+ [0 0 0 0 1 1 1 1]
+ [2 2 2 2 3 3 3 3]
+ [2 2 2 2 3 3 3 3]
+ [2 2 2 2 3 3 3 3]
+ [2 2 2 2 3 3 3 3]]
+first shifted window mixes original windows: [0, 1, 2, 3]
+
+ReLU linear attention: quadratic == linear form: True; intermediate 1024x1024=1,048,576 vs 16x16=256
+CLIP loss (image->text, text->image avg): 0.0007, correct pairs on diagonal: True
+```
+
+볼 포인트:
+- patch를 펴서 곱한 것과 stride 8 conv가 같다. 실제 구현은 대부분 `Conv2d(kernel=P, stride=P)`로 patch embedding을 만든다.
+- window attention은 block-diagonal mask를 씌운 global attention과 같다. 원래는 window 0~3이 나뉘어 있지만, 2칸 민 첫 window는 원래 window 4개의 token을 모두 포함한다. 이렇게 경계를 넘어 정보가 섞인다(실제 Swin은 밀린 뒤 이미지 반대편에서 넘어온 token끼리는 mask로 막는다).
+- ReLU linear attention은 결합 순서만 바꿔서 같은 결과를 낸다. 중간 행렬이 $1024 \times 1024$에서 $16 \times 16$으로 줄어든다.
+
+## 흔한 오해
+
+<Aside type="caution" title="ViT는 CNN보다 항상 정확하다?">
+ViT는 inductive bias가 약해서 데이터가 적으면 비슷한 크기의 CNN보다 못하다. 큰 데이터 pretraining, 강한 augmentation, distillation, MAE 같은 self-supervised 학습이 있어야 앞선다. 작은 edge 모델에서는 CNN이나 CNN-ViT hybrid가 latency 대비 정확도가 좋은 경우가 많다.
+</Aside>
+
+<Aside type="caution" title="파라미터 수가 같으면 해상도를 올려도 비용이 비슷하다?">
+파라미터는 해상도와 무관하지만 연산은 token 수에 따라 늘어난다. linear는 해상도의 제곱, global attention은 4제곱이다. ViT-B/16은 224px에서 layer당 2.9 GFLOPs지만 2048px에서는 1,000 GFLOPs가 넘는다.
+</Aside>
+
+<Aside type="caution" title="linear attention은 softmax attention과 같은 결과를 더 싸게 낸다?">
+결합 순서를 바꿔 같아지는 것은 ReLU 커널을 쓴 attention끼리다. softmax attention과는 다른 함수라 attention 분포가 덜 날카롭고, 그래서 local 정보를 보완하는 conv나 multi-scale 설계가 같이 필요하다.
+</Aside>
+
+<Aside type="caution" title="window attention을 쓰면 먼 곳의 정보를 못 본다?">
+layer 하나만 보면 window 안만 보지만, shifted window와 계층 구조(patch merging)로 층이 쌓일수록 receptive field가 커진다. CNN이 3×3 conv를 쌓아 넓은 영역을 보는 것과 같다. 대신 한 layer에서 바로 먼 token을 보는 global attention의 장점은 줄어든다.
+</Aside>
+
+## Efficient ML 연결
+
+- **15번 레슨**: token 수가 많아서 생기는 문제는 같고, 해법도 겹친다(window = sliding window, linear attention, token을 골라 보기). vision은 causal mask가 없고 2D 구조가 있다는 점만 다르다.
+- **Multimodal LLM**: 이미지 한 장이 수백~수천 token이 되어 LLM의 prefill과 KV cache를 차지한다. token merging, 해상도 선택, vision token 압축이 VLM 효율의 핵심이다.
+- **Diffusion (Lec 17, 18)**: DiT 같은 diffusion backbone은 latent patch에 대한 ViT다. 고해상도 생성은 같은 $R^4$ 문제를 겪고, step마다 반복되므로 더 비싸다.
+- **Edge**: EfficientViT처럼 softmax 없이 matmul과 conv 위주로 만든 구조는 11번 레슨의 엔진 최적화(SIMD, layout)가 잘 먹혀 실제 latency가 FLOPs 감소만큼 줄어든다. 07, 08번 레슨의 NAS도 ViT 구조(depth, width, window 크기) 탐색에 그대로 쓰인다.
+
+## 체크 퀴즈
+
+<Quiz
+  q="384 × 384 이미지를 patch 16인 ViT에 넣는다. [CLS]를 포함한 token 수는?"
+  options={['577', '25', '2,305', '147,457']}
+  answer={0}
+  explain="(384 / 16)^2 = 24^2 = 576 patch에 [CLS]를 더해 577. 25는 한 변의 patch 수(24)에 1을 더한 값, 2,305는 patch를 8로 착각한 값(48^2 + 1), 147,457은 픽셀 수에 1을 더한 값이다."
+/>
+
+<Quiz
+  q="patch 크기를 그대로 두고 이미지 해상도를 가로세로 각각 2배로 하면 ViT layer 하나의 global attention FLOPs(QK^T, PV)는 몇 배가 되나?"
+  options={['2배', '4배', '16배', '8배']}
+  answer={2}
+  explain="token 수 N이 (2)^2 = 4배가 되고, attention 항은 N^2에 비례하므로 16배. 4배는 linear 항(QKV, MLP)의 증가율이다. 2배는 해상도의 증가율을 그대로 쓴 값이다."
+/>
+
+<Quiz
+  q="Swin Transformer가 layer마다 window를 M/2칸 옮기는(shifted window) 이유는?"
+  options={['window 크기를 줄여 연산을 더 줄이기 위해', 'position embedding을 쓰지 않기 위해', 'patch 수를 줄여 해상도를 낮추기 위해', '고정된 window만 쓰면 window 사이에 정보가 오가지 않으므로, 경계를 옮겨 이웃 window의 token이 같은 window에 들어오게 하려고']}
+  answer={3}
+  explain="window attention은 block-diagonal mask와 같아서 window끼리 완전히 분리된다. 다음 layer에서 경계를 옮기면 이전 window 여러 개의 token이 한 window에 모여 정보가 섞인다. 연산량은 그대로이고, 해상도를 줄이는 것은 patch merging이 따로 한다."
+/>
+
+<Quiz
+  q="ViT에 MAE pretraining을 하며 patch의 75%를 가린다. encoder의 linear 항(QKV, O, MLP) 연산은 가리지 않을 때의 몇 배인가?"
+  options={['0.75배', '0.25배', '0.0625배', '1배']}
+  answer={1}
+  explain="MAE encoder는 보이는 25% patch만 처리하므로 token 수에 비례하는 linear 항은 0.25배. 0.75배는 가린 비율을 그대로 쓴 값, 0.0625배는 token 수의 제곱에 비례하는 attention 항의 비율이다. 1배는 BERT처럼 mask token까지 encoder에 넣을 때다."
+/>
+
+## 서술형
+
+### 문제. 고해상도 segmentation을 edge GPU에서
+
+입력 $1024 \times 2048$, patch 16, ViT-B 크기($d = 768$, 12 layers, $d_h = 64$). edge GPU의 실효 연산 속도 20 TFLOPS. layer FLOPs는 linear $24 N d^2$, global attention $4 N^2 d$, ReLU linear attention $4 N d\, d_h$로 계산한다.
+
+(a) token 수 $N$은?
+
+(b) global attention을 쓸 때 layer 하나의 linear, attention FLOPs와 12 layer 전체 FLOPs, latency를 구하라.
+
+(c) attention을 ReLU linear attention으로 바꾸면 전체 FLOPs와 latency는?
+
+(d) (c)에서도 실시간(예: 30 fps = 33 ms)에 못 미친다. 이제 무엇이 병목이고, 어떻게 줄일 수 있나?
+
+<details>
+<summary>풀이 보기</summary>
+
+**(a)** $(1024 / 16) \times (2048 / 16) = 64 \times 128 = 8{,}192$.
+
+**(b)**
+
+- linear: $24 \times 8192 \times 768^2 = 116.0$ GFLOPs
+- attention: $4 \times 8192^2 \times 768 = 206.2$ GFLOPs
+- 12 layers: $12 \times 322.1 = 3.87$ TFLOPs → $3.87 / 20 = 193$ ms
+
+attention이 linear의 1.8배로 더 크다.
+
+**(c)** linear attention: $4 \times 8192 \times 768 \times 64 = 1.61$ GFLOPs (global의 1/128). 12 layers: $12 \times (116.0 + 1.6) = 1.41$ TFLOPs → 70.5 ms. 2.7배 빨라졌다.
+
+**(d)** 이제 linear 항(QKV, O, MLP)이 98% 이상(1.39 TFLOPs)이다. attention을 더 줄여도 소용없고, token 수 $N$이나 $d$를 줄여야 한다.
+
+- **계층 구조**: 앞 단계는 해상도가 높은 대신 channel이 작은 conv(또는 작은 $d$)로, 뒤 단계에서 patch를 합쳐 token을 줄이고 $d$를 키운다. linear 항이 $N d^2$이므로 고해상도 단계의 $d$를 줄이는 것이 크게 효과적이다(EfficientViT, Swin의 설계).
+- **Token 수 줄이기**: 큰 patch, 중요하지 않은 영역 건너뛰기(SparseViT).
+- **Quantization**: INT8로 실효 연산 속도를 높인다(05, 06번 레슨).
+
+</details>
+
+## 더 읽을거리
+
+- [MIT 6.5940 Fall 2026 코스 페이지](https://hanlab.mit.edu/courses/2026-fall-65940)
+- [An Image is Worth 16x16 Words: Transformers for Image Recognition at Scale (ViT, Dosovitskiy et al., 2020)](https://arxiv.org/abs/2010.11929)
+- [Swin Transformer: Hierarchical Vision Transformer using Shifted Windows (Liu et al., 2021)](https://arxiv.org/abs/2103.14030)
+- [EfficientViT: Multi-Scale Linear Attention for High-Resolution Dense Prediction (Cai et al., 2022)](https://arxiv.org/abs/2205.14756)
+- [SparseViT: Revisiting Activation Sparsity for Efficient High-Resolution Vision Transformer (Chen et al., 2023)](https://arxiv.org/abs/2303.17605)
+- [Token Merging: Your ViT But Faster (Bolya et al., 2022)](https://arxiv.org/abs/2210.09461)
+- [Masked Autoencoders Are Scalable Vision Learners (He et al., 2021)](https://arxiv.org/abs/2111.06377)
+- [Learning Transferable Visual Models From Natural Language Supervision (CLIP, Radford et al., 2021)](https://arxiv.org/abs/2103.00020)
