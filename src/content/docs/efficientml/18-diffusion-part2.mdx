@@ -1,0 +1,358 @@
+---
+title: "Lec 18. Diffusion Model (Part II)"
+description: "MIT 6.5940 Fall 2026 Lecture 18. diffusion 비용 = network × step × CFG의 각 항을 줄이는 방법. few-step distillation(progressive, consistency, distribution matching), 더 강한 latent 압축과 linear DiT, W4A4 quantization(SVDQuant의 low-rank 가지), 편집 시 sparse 재계산, step 간 caching과 multi-GPU patch 병렬(DistriFusion)을 계산으로 정리하기"
+track: efficientml
+module: genai
+est: 40min
+prereq: [efficientml/17-diffusion-part1, efficientml/13-llm-quantization]
+sidebar:
+  order: 18
+---
+import Quiz from '../../../components/Quiz.astro';
+import YouTube from '../../../components/YouTube.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<YouTube id="211AhMi_Yds" title="EfficientML.ai Lecture 18 - Diffusion Model (Part II) (MIT 6.5940 Fall 2026)" />
+
+<Aside type="note" title="이 레슨 쓰는 법">
+영상을 보고 아래 노트로 정리한 뒤 문제를 푼다. 노트는 강의를 옮겨 적은 것이 아니라 강의가 다루는 주제를 이 사이트의 다른 레슨과 이어서 다시 유도한 것이다. 슬라이드는 [코스 페이지](https://hanlab.mit.edu/courses/2026-fall-65940)에 있다.
+</Aside>
+
+## 왜 필요한가
+
+17번 레슨에서 이미지 한 장의 비용이 (network 1회) × (step 수) × (CFG면 2)라는 것을 봤다. 고해상도 DiT는 network 1회가 TFLOPs 단위라, 50 step에 CFG까지 쓰면 GPU 하나에서 몇 초씩 걸리고 휴대폰에서는 사실상 불가능하다. 이 레슨은 곱셈의 각 항을 줄이는 방법을 정리한다. step은 distillation으로, network 1회의 비용은 latent 압축·효율적인 구조·quantization으로, 반복되는 계산은 sparse 재계산과 caching으로 줄이고, 남은 latency는 GPU 여러 개로 나눈다. 각각이 앞 레슨들(pruning, quantization, KD, ViT)의 어떤 아이디어를 쓰는지가 이 강의의 핵심이다.
+
+## 직관: 비용 공식의 항마다 칼을 대기
+
+```text
+ 비용 = [network 1회]          × [step 수] × [CFG ×2]
+          │                         │          │
+          ├ latent 더 압축 (DC-AE)   ├ progressive distillation  └ guidance distillation
+          ├ linear attention DiT    ├ consistency model
+          ├ W4A4 (SVDQuant)         └ distribution matching (1~4 step)
+          └ sparse 재계산 (편집), caching (step 간 재사용)
+
+ latency = 비용 / GPU 수  ← DistriFusion: 이미지를 patch로 나눠 GPU마다 하나씩
+```
+
+## 정식 설명
+
+### 용어
+
+**Few-step generation (적은 step 생성)**: 1~8 step만으로 이미지를 만드는 것. 보통 많은 step 모델(teacher)을 distill해서 얻는다.
+
+**Progressive distillation**: student의 한 step이 teacher의 두 step과 같은 결과를 내도록 학습하고, 이것을 반복해 step 수를 매번 절반으로 줄이는 방법.
+*Repeatedly distills a sampler so that one student step matches two teacher steps.*
+
+**Consistency model (일관성 모델)**: 같은 궤적 위의 어떤 $x_t$를 넣어도 같은 $x_0$를 내도록 학습한 모델. 한 step으로 생성할 수 있다.
+
+**Distribution matching distillation (DMD)**: student가 한 번에 만든 이미지의 분포가 teacher의 분포와 같아지도록, 두 분포의 score 차이로 student를 학습하는 방법. 주로 GAN loss를 같이 쓴다.
+
+**Deep compression autoencoder (DC-AE)**: 공간을 32배 이상 줄이는 높은 압축률의 autoencoder. latent token 수를 크게 줄인다.
+
+**SVDQuant**: weight를 16-bit low-rank 가지와 4-bit residual로 나눠, outlier를 low-rank가 흡수하게 하는 W4A4 quantization 방법.
+
+**Spatially sparse inference (공간 희소 추론)**: 이미지 편집에서 바뀐 영역만 다시 계산하고 나머지는 이전 결과를 재사용하는 방법(SIGE).
+
+**Displaced patch parallelism (DistriFusion)**: 이미지를 patch로 나눠 GPU마다 하나씩 처리하되, 다른 patch의 정보는 **이전 step**의 activation을 써서 통신을 계산과 겹치는 방법.
+
+### 1. Step 줄이기: distillation
+
+**Progressive distillation.** teacher sampler가 $N$ step이면, student가 $x_t$에서 한 step으로 teacher의 두 step(DDIM) 결과에 도달하도록 학습한다. 학습이 끝나면 student가 새 teacher가 되어 다시 반복한다. 매 round 절반이 되므로 $N$에서 $N / 2^k$까지 $k$ round:
+
+$$
+k = \log_2 \frac{N_{\text{start}}}{N_{\text{end}}}
+$$
+
+1024 step에서 4 step까지 8 round다. round마다 학습이 필요하고, step이 아주 적어지면 17번 레슨에서 본 평균화(blur) 문제가 남는다.
+
+**Consistency model.** ODE 궤적(DDIM 같은 결정적 sampler의 경로) 위의 모든 점을 그 궤적의 끝 $x_0$로 보내는 함수 $f_\theta(x_t, t)$를 학습한다. 조건은
+
+$$
+f_\theta(x_t, t) = f_\theta(x_{t'}, t') \quad (\text{같은 궤적 위의 } t, t'), \qquad f_\theta(x_\epsilon, \epsilon) = x_\epsilon
+$$
+
+teacher로 $x_t$에서 한 step 가서 얻은 $x_{t'}$를 쓰고, 이웃한 두 점의 출력이 같아지도록 학습한다(consistency distillation). 한 step으로 생성하고, 품질을 더 원하면 noise를 조금 다시 넣어 몇 step 더 밟는다. LoRA로 붙이는 latent consistency model(LCM-LoRA)도 있다.
+
+**Distribution matching (DMD).** student $G$가 noise $z$에서 한 번에 이미지 $G(z)$를 만든다. 개별 sample을 teacher 궤적에 맞추는 대신 **분포**를 맞춘다. 두 분포의 KL을 줄이는 gradient는 두 score의 차이로 쓸 수 있다:
+
+$$
+\nabla_\theta \mathrm{KL}(p_{\text{fake}} \Vert p_{\text{real}}) \approx \mathbb{E}\Big[ \big( s_{\text{fake}}(x_t) - s_{\text{real}}(x_t) \big) \frac{\partial G}{\partial \theta} \Big]
+$$
+
+$s_{\text{real}}$은 고정된 teacher diffusion, $s_{\text{fake}}$는 student 출력으로 계속 학습하는 diffusion이 준다. GAN loss를 더해 선명도를 올린다. 1~4 step에서 teacher 품질에 가까워진다. 09번 레슨의 KD가 출력 분포를 맞춘 것과 같은 생각이다.
+
+**Guidance distillation.** CFG의 두 번 실행($\epsilon_\varnothing + w(\epsilon_c - \epsilon_\varnothing)$)을 $w$를 입력으로 받는 network 한 번이 내도록 distill해서 ×2를 없앤다.
+
+### 2. Network 1회 줄이기: latent와 구조
+
+DiT의 token 수는 latent 해상도와 patch 크기로 정해진다. 1024px 이미지에서
+
+- SD류 VAE($f = 8$) + patch 2: latent $128 \times 128$, token $(128 / 2)^2 = 4096$
+- DC-AE($f = 32$) + patch 1: latent $32 \times 32$, token $1024$
+
+token이 4배 줄면 linear 항은 4배, attention 항은 16배 준다(16번 레슨(#2-해상도와-연산)). 압축률을 높이면 latent channel을 늘려(예: 32) 정보를 보존한다. 여기에 attention을 ReLU linear attention으로 바꾸면(16번 레슨(#4-relu-linear-attention-efficientvit)) 고해상도에서도 token 수에 선형이 된다. Sana 같은 효율적인 text-to-image 모델이 이 조합이다.
+
+### 3. Network 1회 줄이기: W4A4와 SVDQuant
+
+diffusion은 step마다 이미지 전체를 처리하는 **compute-bound** 연산이다. 그래서 LLM decode에 효과적인 W4A16(weight만 4-bit)은 거의 빨라지지 않는다(13번 레슨(#4-어느-방식을-언제-쓰나)). INT4 tensor core를 쓰려면 activation까지 4-bit(W4A4)여야 하는데, 4-bit는 눈금이 15개뿐이라 activation과 weight 양쪽의 outlier에 매우 약하다.
+
+SVDQuant의 순서:
+
+1. **Smoothing**: SmoothQuant(13번 레슨)처럼 $\hat X = X\, \text{diag}(s)^{-1}$, $\hat W = \text{diag}(s)\, W$로 activation outlier를 weight로 옮긴다. activation은 쉬워졌지만 weight에 큰 행이 생겼다.
+2. **Low-rank 분리**: $\hat W$를 SVD해 상위 $r$개 성분 $L_1 L_2$($L_1 \in \mathbb{R}^{C \times r}$, $L_2 \in \mathbb{R}^{r \times O}$)를 떼어 16-bit로 둔다. outlier는 몇 개 방향에 몰려 있어 큰 특이값 몇 개가 대부분을 차지한다.
+3. **Residual 양자화**: $R = \hat W - L_1 L_2$는 크기가 고르게 작아 4-bit로 잘 양자화된다.
+
+$$
+X W = \hat X \hat W = \underbrace{\hat X L_1 L_2}_{\text{16-bit, 작은 rank}} + \underbrace{\hat X R}_{\text{W4A4}}
+\;\approx\; \hat X L_1 L_2 + Q(\hat X)\, Q(R)
+$$
+
+오차는 $\lVert \hat X R - Q(\hat X) Q(R) \rVert$뿐이다. low-rank 가지의 추가 연산은 $r(C + O) / (C O)$ 비율이라, $C = O = 3072$, $r = 32$면 2%다. 그냥 두 kernel로 돌리면 low-rank 가지가 activation을 따로 읽고 써서 느려지므로, 4-bit kernel과 **fuse**해 같은 입력을 한 번만 읽게 한다. 14번 레슨의 LoRA와 모양이 같아서, LoRA를 low-rank 가지에 합쳐 다시 양자화하지 않고 붙일 수도 있다.
+
+### 4. 반복 계산 줄이기: sparse 재계산과 caching
+
+**편집(SIGE).** 이미지 일부만 고치면 network 입력은 편집 영역 근처만 바뀐다. 원본 이미지로 미리 계산한 activation을 저장해 두고, 바뀐 영역을 block 단위로 모아(gather) 그 block만 conv를 다시 계산한 뒤 결과를 다시 뿌린다(scatter). 연산은 편집 면적에 비례하고, block 단위라 GPU에서 실제로 빨라진다. 03, 04번 레슨의 pruning이 weight 대신 **입력의 공간 영역**에 적용된 것이다.
+
+**Step 간 caching.** 인접 step의 network 입력($x_t$와 $x_{t-1}$)은 거의 같아서 깊은 layer의 feature도 비슷하다. 그래서 일부 step에서는 U-Net의 깊은(저해상도) 부분을 재사용하고 얕은 부분만 다시 계산하거나(DeepCache), DiT block 출력을 재사용한다. 코드에서 보듯 변화는 step 구간에 따라 다르므로, 어느 step에서 재사용할지 정하는 것이 중요하다.
+
+### 5. Latency 줄이기: DistriFusion
+
+고해상도 한 장을 GPU $n$개로 빨리 만들고 싶다. 이미지를 patch $n$개로 나눠 GPU마다 하나씩 처리하면 되지만, attention과 conv(GroupNorm 포함)는 다른 patch의 정보를 필요로 해서 layer마다 통신해야 한다. 통신을 기다리면 GPU를 늘려도 빨라지지 않는다.
+
+DistriFusion은 인접 step의 activation이 비슷하다는 점을 이용한다. step $t$에서 다른 patch의 activation이 필요할 때 **step $t+1$에서 받아 둔 것**(stale activation)을 쓰고, 현재 step의 activation 교환은 계산과 **비동기로 겹친다**. 첫 몇 step만 동기식으로 돌려 차이가 큰 초반을 처리한다. 통신이 계산 뒤로 숨어서 GPU 수에 가깝게 빨라지고, 결과 품질은 거의 그대로다. 대가는 activation을 저장할 메모리다.
+
+## Worked example
+
+### 예제 1. 비용 공식에 각 기법 넣기
+
+가정: 1024px latent 기준 network 1회 2 TFLOPs, GPU 실효 50 TFLOPS.
+
+| 설정 | network 호출 | 연산 | 시간 |
+|---|---|---|---|
+| 50 step + CFG, BF16 | 100 | 200 TFLOPs | 4.0 s |
+| 4 step distilled (CFG 포함 distill), BF16 | 4 | 8 TFLOPs | 0.16 s |
+| 위 + W4A4 (INT4가 4배 빠르다는 이상적 가정) | 4 | 8 TFLOPs | 0.04 s |
+
+step과 CFG에서 25배, quantization에서 4배다. 실제 W4A4 속도는 low-rank 가지, 양자화 오버헤드, kernel 효율 때문에 이상값보다 낮다.
+
+### 예제 2. DC-AE의 token 감소
+
+1024 × 1024 이미지.
+
+| autoencoder | latent | patch | token | linear 항 | attention 항 |
+|---|---|---|---|---|---|
+| $f = 8$ | $128 \times 128$ | 2 | 4,096 | 1 | 1 |
+| $f = 32$ | $32 \times 32$ | 1 | 1,024 | 1/4 | 1/16 |
+
+### 예제 3. SVDQuant low-rank 가지의 크기
+
+$C = O = 3072$, $r = 32$: 추가 파라미터 $32 \times (3072 + 3072) = 196{,}608$, 원래 $3072^2 = 9{,}437{,}184$의 2.08%. 16-bit이므로 메모리로는 4-bit weight(약 5.0 MB)에 0.39 MB가 붙는다. 코드처럼 $C = O = 1024$인 작은 행렬이면 같은 $r$에서 비율이 3배 커진다. 큰 모델일수록 low-rank 가지가 싸다.
+
+### 예제 4. 편집 영역 재계산
+
+$128 \times 128$ latent에서 $40 \times 40$ 영역을 편집(면적 9.8%). $8 \times 8$ block 단위로 덮으면 256개 중 30개, 11.7%를 다시 계산한다. block 경계 때문에 면적보다 약간 많다. conv의 receptive field 때문에 layer마다 주변으로 한두 칸씩 넓혀야 하는 것은 이 계산에서 생략했다.
+
+## 코드
+
+```python
+import numpy as np
+rng = np.random.default_rng(0)
+
+def qsym(x, bits, axis):
+    qmax = 2 ** (bits - 1) - 1
+    s = np.maximum(np.abs(x).max(axis=axis, keepdims=True), 1e-8) / qmax
+    return np.clip(np.round(x / s), -qmax, qmax) * s
+def qgroup(x, bits, g, axis):
+    """axis 방향으로 g개씩 묶어 group마다 scale (W4A4에서 activation, weight 모두 group 64)"""
+    x = np.moveaxis(x, axis, -1); sh = x.shape
+    xq = qsym(x.reshape(*sh[:-1], sh[-1] // g, g), bits, -1).reshape(sh)
+    return np.moveaxis(xq, -1, axis)
+rel = lambda y, r: np.linalg.norm(y - r) / np.linalg.norm(r)
+
+# 1) SVDQuant: W4A4에서 activation outlier를 smoothing으로 weight로 옮기고, weight의 큰 부분은 16-bit low-rank 가지가 흡수
+T, C, O, g = 256, 1024, 1024, 64
+X = rng.normal(size=(T, C)); X[:, rng.choice(C, 16, replace=False)] *= 40      # outlier channel
+W = rng.normal(0, C ** -0.5, size=(C, O)); W[rng.choice(C, 8, replace=False)] *= 10  # weight에도 큰 행
+Y = X @ W
+A4 = lambda x: qgroup(x, 4, g, axis=1)          # activation: token마다 channel 64개씩
+W4 = lambda w: qgroup(w, 4, g, axis=0)          # weight: output마다 input channel 64개씩
+print("W4A4 relative output error (group 64)")
+print(f"  naive                         : {rel(A4(X) @ W4(W), Y):.4f}")
+s = np.sqrt(np.abs(X).max(0) / np.abs(W).max(1))                 # SmoothQuant alpha = 0.5
+Xs, Ws = X / s, W * s[:, None]
+print(f"  SmoothQuant only              : {rel(A4(Xs) @ W4(Ws), Y):.4f}")
+U, S, Vt = np.linalg.svd(Ws, full_matrices=False)
+for r in (8, 16, 32, 64):
+    L1, L2 = U[:, :r] * S[:r], Vt[:r]                           # 16-bit low-rank branch
+    R = Ws - L1 @ L2                                            # residual -> 4-bit
+    Yhat = A4(Xs) @ W4(R) + Xs @ L1 @ L2                        # 가지는 원래 정밀도로 계산
+    print(f"  SVDQuant r={r:2d} (+{r * (C + O) / (C * O):.1%} params): {rel(Yhat, Y):.4f}")
+print(f"  singular values of smoothed W: top {S[0]:.1f}, 8th {S[7]:.1f}, 32nd {S[31]:.1f}, median {np.median(S):.2f}")
+
+# 2) 인접 step의 network 입력/출력은 비슷하다 (caching, DistriFusion의 근거) - Lec 17의 장난감 diffusion
+Tn = 1000; beta = np.linspace(1e-4, 0.02, Tn); abar = np.cumprod(1 - beta)
+mus, sd = np.array([-2.0, 2.0]), 0.1
+def eps_hat(x, a):
+    var = a * sd ** 2 + 1 - a
+    lp = -(x[:, None] - np.sqrt(a) * mus) ** 2 / (2 * var)
+    r = np.exp(lp - lp.max(1, keepdims=True)); r /= r.sum(1, keepdims=True)
+    x0 = (r * (mus + np.sqrt(a) * sd ** 2 / var * (x[:, None] - np.sqrt(a) * mus))).sum(1)
+    return (x - np.sqrt(a) * x0) / np.sqrt(1 - a)
+ts = np.linspace(Tn - 1, 0, 50).round().astype(int)
+x = rng.normal(size=4096); prev = None; changes = []
+for i, t in enumerate(ts):
+    e = eps_hat(x, abar[t])
+    if prev is not None: changes.append(np.linalg.norm(e - prev) / np.linalg.norm(prev))
+    prev = e
+    x0 = (x - np.sqrt(1 - abar[t]) * e) / np.sqrt(abar[t])
+    a_prev = abar[ts[i + 1]] if i + 1 < len(ts) else 1.0
+    x = np.sqrt(a_prev) * x0 + np.sqrt(1 - a_prev) * e
+c = np.array(changes)
+print(f"\nDDIM 50 steps: relative change of eps prediction between steps - "
+      f"median {np.median(c):.3f}, first 10 steps {c[:10].mean():.3f}, last 10 steps {c[-10:].mean():.3f}")
+
+# 3) 편집할 때 바뀐 영역만 다시 계산 (SIGE): block 단위로 바뀐 영역을 덮어야 한다
+H = W_ = 128; blk = 8
+mask = np.zeros((H, W_), bool); mask[40:80, 30:70] = True                     # 40x40 편집 영역
+cover = mask.reshape(H // blk, blk, W_ // blk, blk).any((1, 3))
+print(f"\nedit area {mask.mean():.1%} of latent, blocks to recompute {cover.mean():.1%} "
+      f"({cover.sum()} of {cover.size} blocks of {blk}x{blk})")
+
+# 4) 비용 계산 (가정: latent 1024px 기준 network 1회 2 TFLOPs, GPU 실효 50 TFLOPS)
+net = 2.0
+for name, steps, cfg, speed in [("50 step + CFG, BF16", 50, 2, 1), ("4 step distilled, BF16", 4, 1, 1),
+                                ("4 step distilled, W4A4 (ideal 4x)", 4, 1, 4)]:
+    tf = net * steps * cfg
+    print(f"{name:34s}: {tf:6.1f} TFLOPs -> {tf / (50 * speed):.3f} s")
+```
+
+```text
+W4A4 relative output error (group 64)
+  naive                         : 0.2998
+  SmoothQuant only              : 0.0889
+  SVDQuant r= 8 (+1.6% params): 0.0745
+  SVDQuant r=16 (+3.1% params): 0.0586
+  SVDQuant r=32 (+6.2% params): 0.0539
+  SVDQuant r=64 (+12.5% params): 0.0507
+  singular values of smoothed W: top 43.9, 8th 34.5, 32nd 10.3, median 4.35
+
+DDIM 50 steps: relative change of eps prediction between steps - median 0.027, first 10 steps 0.000, last 10 steps 0.169
+
+edit area 9.8% of latent, blocks to recompute 11.7% (30 of 256 blocks of 8x8)
+50 step + CFG, BF16               :  200.0 TFLOPs -> 4.000 s
+4 step distilled, BF16            :    8.0 TFLOPs -> 0.160 s
+4 step distilled, W4A4 (ideal 4x) :    8.0 TFLOPs -> 0.040 s
+```
+
+볼 포인트:
+- W4A4를 그냥 쓰면 출력 오차가 30%로 쓸 수 없다. smoothing만 해도 8.9%로 줄고, low-rank 가지($r = 16$)를 더하면 5.9%가 된다. smoothing된 weight의 특이값은 상위 몇 개(43.9, 34.5, ...)가 median(4.35)보다 10배 가까이 커서, 소수의 방향만 떼어 내도 효과가 크다. 장난감 행렬이라 실제 모델의 오차와 rank 선택은 다르다.
+- 인접 step 사이 $\epsilon$ 예측의 변화는 중간값 2.7%로 작다. 하지만 마지막 10 step은 평균 17%로 커진다. 초반에는 재사용이 안전하고 마지막(세부를 만드는 구간)에는 다시 계산해야 한다는 뜻이다. DistriFusion이 stale activation을 쓰고, caching 기법이 step 구간을 골라 재사용하는 근거다.
+
+## 흔한 오해
+
+<Aside type="caution" title="LLM처럼 weight만 4-bit로 줄이면 diffusion도 빨라진다?">
+LLM decode는 weight 읽기가 병목인 memory-bound라 W4A16이 빠르다. diffusion은 step마다 큰 activation 전체를 처리하는 compute-bound라 weight를 줄여도 연산은 BF16 그대로다. 메모리는 줄지만 속도를 얻으려면 activation까지 낮은 정밀도로 계산해야 한다(W8A8, W4A4).
+</Aside>
+
+<Aside type="caution" title="DDIM으로 step만 줄이면 distillation이 필요 없다?">
+DDIM은 학습 없이 50~20 step까지는 잘 되지만, 4 step 이하로 가면 x0 추정이 여러 가능성의 평균이 되어 흐려진다(17번 레슨 코드의 2 step 결과). 1~4 step에서 선명한 이미지를 얻으려면 그 step 수에 맞춰 학습한 student(consistency, DMD 등)가 필요하다.
+</Aside>
+
+<Aside type="caution" title="SVDQuant의 low-rank 가지는 LoRA처럼 추가로 학습하는 파라미터다?">
+low-rank 가지는 학습하지 않는다. smoothing된 weight의 SVD로 정해지는 상위 성분이다. 목적은 적응이 아니라 양자화하기 어려운 큰 성분을 16-bit로 따로 빼 두는 것이다. 모양이 LoRA와 같아서 LoRA를 합치기 쉬울 뿐이다.
+</Aside>
+
+<Aside type="caution" title="GPU를 n개 쓰면 patch로 나누기만 해도 n배 빨라진다?">
+attention과 conv가 patch 경계를 넘는 정보를 필요로 해서 layer마다 통신이 생긴다. 통신을 기다리면 GPU를 늘려도 거의 빨라지지 않는다. DistriFusion은 이전 step의 activation을 쓰고 현재 통신을 계산 뒤로 숨겨서 이 문제를 피한다.
+</Aside>
+
+## Efficient ML 연결
+
+- **09번 레슨(KD) → few-step distillation**: progressive distillation은 teacher의 두 step을 흉내 내고, DMD는 teacher의 출력 분포를 맞춘다. KD가 생성 모델의 step 수 줄이기로 확장된 것이다.
+- **13번 레슨 → SVDQuant**: SmoothQuant의 migration을 그대로 쓰고, 그 결과 weight에 생긴 outlier를 low-rank로 흡수한다. LLM에서는 decode가 memory-bound라 W4A16이 맞았지만 diffusion은 compute-bound라 W4A4가 맞다. 같은 양자화도 roofline 위치에 따라 선택이 다르다.
+- **03, 04번 레슨 → sparse 재계산**: pruning이 weight를 0으로 만들었다면 SIGE는 바뀌지 않은 공간 영역을 건너뛴다. 둘 다 block 단위로 해야 하드웨어에서 실제로 빨라진다.
+- **16번 레슨 → DC-AE, linear DiT**: 고해상도 ViT의 token 수 문제를 autoencoder 압축과 linear attention으로 푼다.
+- **Lec 19(분산 학습)**: DistriFusion의 patch 병렬과 통신-계산 겹치기는 다음 강의의 data/tensor/pipeline 병렬과 같은 문제를 추론에서 푼 것이다.
+
+## 체크 퀴즈
+
+<Quiz
+  q="512 step sampler를 progressive distillation으로 8 step까지 줄이려면 몇 round가 필요한가?"
+  options={['64', '6', '504', '3']}
+  answer={1}
+  explain="round마다 step이 절반이 되므로 log2(512 / 8) = log2(64) = 6 round. 64는 줄어드는 배율 자체이고, 504는 step 수의 차이, 3은 log2(8)로 목표 step 수만 본 값이다."
+/>
+
+<Quiz
+  q="4096 × 4096 linear layer에 rank 32인 16-bit low-rank 가지를 붙이는 SVDQuant에서, 가지의 파라미터 수와 원래 weight 대비 비율은?"
+  options={['16,777,216 (100%)', '131,072 (약 0.8%)', '1,024 (약 0.006%)', '262,144 (약 1.6%)']}
+  answer={3}
+  explain="L1은 4096 × 32, L2는 32 × 4096이라 32 × (4096 + 4096) = 262,144, 4096^2 = 16,777,216의 1.56%. 131,072는 L1, L2 중 하나만 센 값이고, 1,024는 r^2, 16,777,216은 원래 weight 전체다."
+/>
+
+<Quiz
+  q="SVDQuant가 smoothing 뒤에 weight의 상위 특이값 성분을 16-bit low-rank 가지로 떼어 내는 이유로 가장 알맞은 것은?"
+  options={['smoothing으로 activation outlier가 weight로 옮겨가 weight에 큰 성분이 생기는데, 이것이 소수의 방향에 몰려 있어 low-rank로 떼면 residual이 고르게 작아져 4-bit로 잘 양자화되기 때문', 'low-rank 가지가 activation을 4-bit로 바꿔 주기 때문', '특이값이 큰 성분은 출력에 영향이 없어서 버려도 되기 때문', 'LoRA fine-tuning을 하기 위해 학습 파라미터를 만드는 것이기 때문']}
+  answer={0}
+  explain="4-bit는 activation과 weight 양쪽의 outlier에 약하다. smoothing은 activation을 쉽게 만드는 대신 weight에 큰 성분을 만든다. 그 성분은 몇 개 특이값에 몰려 있으므로 16-bit 가지로 정확히 계산하고, 남은 residual만 4-bit로 양자화한다. 큰 성분은 버리는 것이 아니라 고정밀로 따로 계산하며, 학습하지 않는다."
+/>
+
+<Quiz
+  q="DistriFusion이 다른 GPU가 맡은 patch의 정보를 현재 step이 아닌 이전 step의 activation으로 쓰는 이유는?"
+  options={['이전 step의 activation이 더 정확하기 때문', 'GPU 메모리를 줄이기 위해', '인접 step의 activation은 매우 비슷해서 오래된 값을 써도 품질이 거의 같고, 그 덕분에 현재 step의 통신을 기다리지 않고 계산과 겹쳐 숨길 수 있기 때문', '각 patch는 서로 독립이라 원래 다른 patch의 정보가 필요 없기 때문']}
+  answer={2}
+  explain="attention과 conv는 다른 patch의 정보가 필요하므로 layer마다 통신해야 한다. 이를 동기식으로 기다리면 GPU를 늘려도 빨라지지 않는다. 인접 step 사이 변화가 작아서(코드의 중간값 2.7%) 이전 step의 값으로 대신하고, 현재 값은 비동기로 보내 다음 step에 쓴다. 대신 activation을 저장할 메모리가 더 든다."
+/>
+
+## 서술형
+
+### 문제. 노트북 GPU에서 12B DiT 돌리기
+
+12B 파라미터 DiT를 메모리 16 GB, 실효 BF16 50 TFLOPS인 노트북 GPU에서 돌린다. 1024px에서 network 1회는 2 TFLOPs라고 가정한다. 파라미터는 모두 linear layer($C = O = 3072$)에 있다고 단순화한다. GB는 $10^9$ B.
+
+(a) BF16 weight 크기는? 들어가는가?
+
+(b) W4A4 SVDQuant로 바꾼다. 4-bit weight에 group 64마다 FP16 scale 하나, low-rank 가지 $r = 32$는 BF16이다. weight 메모리를 구하라.
+
+(c) 50 step + CFG(BF16)는 몇 초인가? 4 step distilled(guidance도 distill)로 바꾸면? 여기에 W4A4로 INT4 연산이 BF16보다 4배 빠르다고 보면? low-rank 가지의 연산(BF16)도 포함해 계산하라.
+
+(d) (c)의 마지막 설정에서 이미지 1장에 0.04초 근처가 나온다. 실제로는 이보다 느린 이유를 두 가지 들어라.
+
+<details>
+<summary>풀이 보기</summary>
+
+**(a)** $12 \times 10^9 \times 2 = 24$ GB > 16 GB. 들어가지 않는다.
+
+**(b)**
+
+- 4-bit weight + scale: $4 + 16/64 = 4.25$ bit → $12 \times 10^9 \times 4.25 / 8 = 6.375$ GB
+- low-rank 비율: $32 \times 6144 / 3072^2 = 2.08\%$ → 파라미터 $0.25 \times 10^9$, BF16로 0.50 GB
+- 합: 약 6.9 GB. 16 GB에 들어가고 activation과 text encoder 자리가 남는다.
+
+**(c)**
+
+- 50 step + CFG: $2 \times 50 \times 2 = 200$ TFLOPs → $200 / 50 = 4.0$ s
+- 4 step: 8 TFLOPs → 0.16 s
+- W4A4: network 1회 중 98% 정도(본체)는 4배 빨라지고, low-rank 가지 2.08%는 BF16 그대로다. 1회 시간 $= (2 \times 0.98 / (50 \times 4) + 2 \times 0.0208 / 50)$ s $= 0.0098 + 0.00083 = 0.0106$ s. 4 step이면 약 0.042 s.
+
+결합하면 4초에서 0.04초로 약 95배다. 거의 전부 step 감소(25배)와 W4A4(약 3.8배)의 곱이다.
+
+**(d)**
+
+- network 밖의 비용: text encoder, VAE decoder(고해상도 conv라 무겁다), scheduler 오버헤드는 이 계산에 없다. step이 4로 줄면 이 고정 비용의 비중이 커진다.
+- 실효 연산 속도: 4-bit 양자화와 dequantize, low-rank 가지의 별도 메모리 접근(fuse하지 않으면), attention 같은 양자화하지 않은 부분, 작은 batch에서 tensor core 활용률 저하 때문에 4배를 다 얻지 못한다. 메모리 대역폭에 묶이는 layer도 있다.
+
+</details>
+
+## 더 읽을거리
+
+- [MIT 6.5940 Fall 2026 코스 페이지](https://hanlab.mit.edu/courses/2026-fall-65940)
+- [Progressive Distillation for Fast Sampling of Diffusion Models (Salimans & Ho, 2022)](https://arxiv.org/abs/2202.00512)
+- [Consistency Models (Song et al., 2023)](https://arxiv.org/abs/2303.01469)
+- [One-step Diffusion with Distribution Matching Distillation (Yin et al., 2023)](https://arxiv.org/abs/2311.18828)
+- [SVDQuant: Absorbing Outliers by Low-Rank Components for 4-Bit Diffusion Models (Li et al., 2024)](https://arxiv.org/abs/2411.05007)
+- [Efficient Spatially Sparse Inference for Conditional GANs and Diffusion Models (SIGE, Li et al., 2022)](https://arxiv.org/abs/2211.02048)
+- [DistriFusion: Distributed Parallel Inference for High-Resolution Diffusion Models (Li et al., 2024)](https://arxiv.org/abs/2402.19481)
+- [Deep Compression Autoencoder for Efficient High-Resolution Diffusion Models (Chen et al., 2024)](https://arxiv.org/abs/2410.10733)
+- [SANA: Efficient High-Resolution Image Synthesis with Linear Diffusion Transformers (Xie et al., 2024)](https://arxiv.org/abs/2410.10629)
