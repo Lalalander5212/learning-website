@@ -1,0 +1,357 @@
+---
+title: "Lec 19. Distributed Training (Part I)"
+description: "MIT 6.5940 Fall 2026 Lecture 19. 큰 모델 학습을 GPU 여러 개로 나누는 세 축(data, pipeline, tensor parallelism)과 ZeRO/FSDP를 유도하고, ring all-reduce 통신량, ZeRO 단계별 GPU당 메모리, pipeline bubble, Megatron식 tensor 분할의 통신을 숫자로 계산하기"
+track: efficientml
+module: training
+est: 40min
+prereq: [efficientml/14-llm-post-training, arch-foundations/17-multicore-coherence]
+sidebar:
+  order: 19
+---
+import Quiz from '../../../components/Quiz.astro';
+import YouTube from '../../../components/YouTube.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<YouTube id="pU6l6sDQ_SA" title="EfficientML.ai Lecture 19 - Distributed Training (Part I) (MIT 6.5940 Fall 2026)" />
+
+<Aside type="note" title="이 레슨 쓰는 법">
+영상을 보고 아래 노트로 정리한 뒤 문제를 푼다. 노트는 강의를 옮겨 적은 것이 아니라 강의가 다루는 주제를 이 사이트의 다른 레슨과 이어서 다시 유도한 것이다. 슬라이드는 [코스 페이지](https://hanlab.mit.edu/courses/2026-fall-65940)에 있다. 이 레슨부터 Chapter III(Efficient Training)다.
+</Aside>
+
+## 왜 필요한가
+
+12번 레슨의 $C \approx 6ND$로 7B 모델을 1T token 학습하면 $4.2 \times 10^{22}$ FLOPs다. GPU 하나가 실효 300 TFLOPS여도 4.4년이 걸린다. 메모리도 문제다. 14번 레슨(#5-학습-메모리)에서 Adam mixed precision 학습은 파라미터당 16 byte라 7B 모델만으로 112 GB, GPU 하나(80 GB)에 들어가지 않는다. 그래서 학습을 GPU 수백~수천 개로 나눠야 한다. **무엇을** 나누느냐(데이터, layer, 행렬)에 따라 메모리, 통신량, 유휴 시간이 다르다. 이 레슨은 세 축과 ZeRO를 유도하고 각각의 비용을 계산한다.
+
+## 직관: 큰 책 번역을 여럿이 나누기
+
+```text
+ Data parallel      : 모두 사전(모델) 전체를 갖고, 책의 다른 장(batch)을 번역.
+                      끝나면 서로 고친 사항(gradient)을 모아 평균 → all-reduce
+ ZeRO / FSDP        : 사전을 쪼개 나눠 갖고, 필요할 때만 빌려 봄 → 메모리 1/N
+ Pipeline parallel  : 1장부터 12장까지 layer를 사람마다 몇 개씩. 앞 사람이 끝내야 다음 사람 시작
+                      → 기다리는 시간(bubble)을 micro-batch로 줄임
+ Tensor parallel    : 한 문장(행렬곱)을 여럿이 나눠 계산하고 합침 → layer마다 통신
+
+  GPU0  GPU1  GPU2  GPU3          GPU0 ─► GPU1 ─► GPU2 ─► GPU3        GPU0 ┬ GPU1
+  [모델][모델][모델][모델]          L1-3    L4-6    L7-9    L10-12       W[:, :h/2] │ W[:, h/2:]
+  batch0 batch1 batch2 batch3        (pipeline)                         (tensor)
+  (data)
+```
+
+## 정식 설명
+
+### 용어
+
+**Data parallelism (데이터 병렬)**: 모든 worker가 모델 전체를 복제해 갖고, batch를 나눠 각자 gradient를 계산한 뒤 평균을 맞춰 같은 update를 하는 방식.
+*Each worker holds a full replica and processes a different shard of the batch; gradients are averaged.*
+
+**All-reduce**: 모든 worker의 같은 크기 버퍼를 원소별로 더한(또는 평균낸) 결과를 모든 worker가 갖게 하는 집단 통신.
+
+**Reduce-scatter / All-gather**: reduce-scatter는 합한 결과를 $N$조각으로 나눠 worker마다 한 조각씩 갖게 하고, all-gather는 조각들을 모아 모두가 전체를 갖게 한다. all-reduce = reduce-scatter + all-gather.
+
+**Parameter server**: 중앙 서버가 gradient를 모으고 weight를 나눠 주는 방식. 서버의 대역폭이 병목이라 지금은 all-reduce를 주로 쓴다.
+
+**ZeRO (Zero Redundancy Optimizer)**: data parallel에서 중복 저장되는 optimizer 상태, gradient, parameter를 worker 사이에 나눠(shard) 메모리를 줄이는 방법. PyTorch의 **FSDP**가 ZeRO-3과 같다.
+
+**Pipeline parallelism (파이프라인 병렬)**: 모델을 layer 단위로 stage $p$개로 나눠 GPU마다 하나씩 맡기고, batch를 micro-batch $m$개로 쪼개 흘려보내는 방식.
+
+**Pipeline bubble**: pipeline에서 stage가 앞 stage를 기다리며 노는 시간.
+
+**Tensor parallelism (텐서 병렬)**: layer 하나의 행렬곱을 여러 GPU로 나눠 계산하는 방식(Megatron-LM).
+
+### 1. Data parallelism
+
+loss가 sample별 loss의 평균이면 gradient도 평균이다. batch를 크기가 같은 $N$개 shard로 나누면
+
+$$
+\nabla_w \frac{1}{B} \sum_{i=1}^{B} \ell_i = \frac{1}{N} \sum_{k=1}^{N} \underbrace{\frac{N}{B} \sum_{i \in \text{shard}_k} \nabla_w \ell_i}_{g_k:\ \text{worker } k\text{의 평균 gradient}}
+$$
+
+이므로 worker마다 $g_k$를 구해 평균내면 GPU 하나로 큰 batch를 돌린 것과 똑같다. 모두 같은 $\bar g$로 같은 update를 하므로 weight가 계속 같게 유지된다. 단점: 모든 worker가 모델, gradient, optimizer 상태를 **전부** 갖는다. 메모리가 전혀 줄지 않는다. global batch가 $N$배 커지므로 learning rate를 조정해야 한다(linear scaling, warmup).
+
+### 2. Ring all-reduce
+
+worker $N$개가 ring으로 이어져 있고 각자 크기 $M$의 gradient를 갖는다. 버퍼를 $N$조각으로 나눈다.
+
+1. **Reduce-scatter** ($N - 1$ step): step마다 각자 한 조각을 오른쪽에 보내고, 받은 조각을 자기 것에 더한다. 끝나면 worker마다 한 조각씩 **완전히 합쳐진** 조각을 갖는다.
+2. **All-gather** ($N - 1$ step): 완성된 조각을 다시 돌려서 모두가 전부 갖는다.
+
+worker 하나가 보내는 양은
+
+$$
+2 (N - 1) \cdot \frac{M}{N} = 2 \frac{N - 1}{N} M \;\approx\; 2M
+$$
+
+**$N$에 거의 무관**하다. worker가 늘어도 worker당 통신량이 2M을 넘지 않는다. parameter server는 서버 하나가 $N M$을 받아야 해서 $N$에 비례해 느려진다. 그래서 ring(그리고 tree, hierarchical) all-reduce가 표준이다. 대신 step 수가 $2(N - 1)$이라 작은 메시지에서는 지연(latency)이 쌓인다.
+
+또 gradient 통신은 backward와 겹칠 수 있다. 뒤쪽 layer의 gradient가 먼저 나오므로, 그 bucket부터 all-reduce를 시작하고 앞쪽 layer의 backward는 계속 진행한다(PyTorch DDP의 bucket).
+
+### 3. ZeRO와 FSDP
+
+모델 파라미터 수 $\Psi$, worker $N$개. 파라미터당 FP16 weight 2, FP16 gradient 2, optimizer 상태(FP32 master + Adam $m$, $v$) 12 byte.
+
+| 단계 | 나누는 것 | GPU당 메모리 |
+|---|---|---|
+| Data parallel | 없음 | $16\Psi$ |
+| ZeRO-1 | optimizer 상태 | $4\Psi + 12\Psi / N$ |
+| ZeRO-2 | + gradient | $2\Psi + 14\Psi / N$ |
+| ZeRO-3 / FSDP | + parameter | $16\Psi / N$ |
+
+동작:
+
+- **ZeRO-1, 2**: gradient를 all-reduce하는 대신 reduce-scatter해서 worker $k$는 $k$번째 조각의 합만 갖는다. 그 조각의 optimizer 상태로 그 조각의 weight만 update하고, all-gather로 새 weight를 모두에게 나눈다. 통신량은 reduce-scatter + all-gather = all-reduce와 **같다**. 메모리는 공짜로 줄인 셈이다.
+- **ZeRO-3 / FSDP**: weight도 나눠 갖는다. layer의 forward 직전에 그 layer의 weight를 all-gather하고 끝나면 버린다. backward 때 다시 all-gather하고, gradient는 reduce-scatter한다. 통신량은 all-gather 2번 + reduce-scatter 1번이라 data parallel의 1.5배다.
+
+activation 메모리는 ZeRO로 줄지 않는다. batch, sequence 길이에 비례해 따로 들고, activation checkpointing(Part II)으로 줄인다.
+
+### 4. Pipeline parallelism
+
+layer를 stage $p$개로 나누면 GPU마다 파라미터가 $1/p$. 통신은 stage 경계의 activation(과 그 gradient)만이라 작다. 문제는 순서다. batch 하나를 통째로 흘리면 한 번에 한 stage만 일한다. GPipe는 batch를 micro-batch $m$개로 쪼개 흘린다. forward와 backward가 micro-batch마다 1칸씩 걸린다고 하면 전체 시간은 $2(m + p - 1)$칸이고 stage마다 일하는 칸은 $2m$이므로
+
+$$
+\text{bubble 비율} = 1 - \frac{2m}{2(m + p - 1)} = \frac{p - 1}{m + p - 1}
+$$
+
+$m \gg p$여야 bubble이 작다. 하지만 $m$을 키우면 micro-batch마다 activation을 backward까지 들고 있어야 해서 메모리가 는다. 1F1B schedule(PipeDream)은 forward 하나, backward 하나를 번갈아 해서 bubble은 같지만 들고 있는 activation이 최대 $p$개로 제한된다. interleaved schedule은 GPU마다 stage를 여러 개 맡겨 bubble을 더 줄인다.
+
+### 5. Tensor parallelism (Megatron)
+
+Transformer MLP $Y = \text{GeLU}(X A) B$를 GPU $t$개로 나눈다.
+
+- $A$를 **column**으로 나눈다: $A = [A_1, \dots, A_t]$. GPU $i$는 $\text{GeLU}(X A_i)$를 계산한다. GeLU는 원소별이므로 열 조각마다 따로 적용해도 된다. 통신 없음.
+- $B$를 **row**로 나눈다: $B = [B_1; \dots; B_t]$. GPU $i$는 $\text{GeLU}(X A_i) B_i$를 계산한다. 이것은 $Y$의 **부분합**이다.
+- $Y = \sum_i \text{GeLU}(X A_i) B_i$: **all-reduce 한 번**.
+
+$A$를 row로 나누면 GPU마다 $XA$의 부분합만 가지므로, GeLU 전에 합쳐야 해서 통신이 한 번 더 든다(GeLU는 비선형이라 부분합에 먼저 적용하면 틀린다. 코드에서 확인). attention도 같은 방식으로 head를 GPU에 나누고($W_Q, W_K, W_V$는 column, $W_O$는 row) all-reduce 한 번이다. 그래서 Transformer layer 하나에 forward all-reduce 2번, backward 2번이다.
+
+tensor parallel은 **layer마다** activation 크기의 통신을 하므로 매우 빠른 연결이 필요하다. 그래서 보통 NVLink로 묶인 한 서버(GPU 8개) 안에서만 쓴다. 실제 대규모 학습은 서버 안은 tensor parallel, 서버 사이는 pipeline과 data parallel(+ZeRO)을 섞는 **3D parallelism**이다(Part II).
+
+## Worked example
+
+### 예제 1. ZeRO 단계별 메모리 (7.5B, GPU 64개)
+
+$\Psi = 7.5 \times 10^9$, $N = 64$.
+
+- data parallel: $16 \times 7.5 = 120$ GB
+- ZeRO-1: $4 \times 7.5 + 12 \times 7.5 / 64 = 30 + 1.41 = 31.4$ GB
+- ZeRO-2: $2 \times 7.5 + 14 \times 7.5 / 64 = 15 + 1.64 = 16.6$ GB
+- ZeRO-3: $16 \times 7.5 / 64 = 1.9$ GB
+
+optimizer 상태 12 byte가 가장 크므로 ZeRO-1만으로 4배 가까이 준다.
+
+### 예제 2. Ring all-reduce 시간
+
+7B 모델, FP16 gradient $M = 14$ GB, GPU 8개. worker당 보내는 양 $2 \times 7/8 \times 14 = 24.5$ GB.
+
+- NVLink급 100 GB/s: 0.24 s
+- 100 Gbps Ethernet(12.5 GB/s): 1.96 s
+
+같은 통신이 서버 사이로 가면 8배 느려진다. 그래서 서버 사이 연결(InfiniBand 등)과 통신을 줄이는 기법(Part II)이 중요하다.
+
+### 예제 3. Pipeline bubble
+
+| $p$ | $m$ | bubble $(p - 1)/(m + p - 1)$ |
+|---|---|---|
+| 4 | 4 | 3/7 = 42.9% |
+| 4 | 16 | 3/19 = 15.8% |
+| 8 | 8 | 7/15 = 46.7% |
+| 8 | 32 | 7/39 = 17.9% |
+
+stage를 늘리면 같은 bubble을 위해 micro-batch도 늘려야 한다.
+
+## 코드
+
+```python
+import numpy as np
+rng = np.random.default_rng(0)
+
+# 1) Data parallel: shard마다 평균 gradient를 구해 다시 평균내면 전체 batch gradient와 같다 (shard 크기가 같을 때)
+n, d, N = 1024, 8, 4
+X = rng.normal(size=(n, d)); y = X @ rng.normal(size=d) + 0.1 * rng.normal(size=n); w = np.zeros(d)
+grad = lambda Xb, yb, w: 2 * Xb.T @ (Xb @ w - yb) / len(yb)          # MSE gradient
+g_full = grad(X, y, w)
+g_dp = np.mean([grad(Xs, ys, w) for Xs, ys in zip(np.split(X, N), np.split(y, N))], axis=0)
+print(f"data parallel: mean of {N} shard gradients == full-batch gradient: {np.allclose(g_full, g_dp)}")
+
+# 2) Ring all-reduce: reduce-scatter (N-1 step) + all-gather (N-1 step), step마다 chunk 하나를 오른쪽으로
+def ring_allreduce(bufs):
+    N = len(bufs); chunks = [np.array_split(b.copy(), N) for b in bufs]; sent = 0
+    for step in range(N - 1):                                # reduce-scatter
+        msgs = [(i, (i - step) % N, chunks[i][(i - step) % N].copy()) for i in range(N)]
+        for i, c, data in msgs:
+            chunks[(i + 1) % N][c] += data; sent += data.size
+    for step in range(N - 1):                                # all-gather: 완성된 chunk를 돌림
+        msgs = [(i, (i + 1 - step) % N, chunks[i][(i + 1 - step) % N].copy()) for i in range(N)]
+        for i, c, data in msgs:
+            chunks[(i + 1) % N][c] = data; sent += data.size
+    return [np.concatenate(c) for c in chunks], sent / N
+M = 1200
+bufs = [rng.normal(size=M) for _ in range(N)]
+out, per_worker = ring_allreduce(bufs)
+print(f"ring all-reduce correct on all workers: {all(np.allclose(o, sum(bufs)) for o in out)}; "
+      f"sent per worker {per_worker:.0f} = 2(N-1)/N * M = {2 * (N - 1) / N * M:.0f}")
+
+# 3) ZeRO: 7.5B 모델, Adam mixed precision (weight 2 + grad 2 + optimizer 12 byte/param), GPU 64개
+P, Nd = 7.5e9, 64
+for name, mem in [("baseline DP", 16 * P), ("ZeRO-1 (optimizer states)", 4 * P + 12 * P / Nd),
+                  ("ZeRO-2 (+gradients)", 2 * P + 14 * P / Nd), ("ZeRO-3 / FSDP (+parameters)", 16 * P / Nd)]:
+    print(f"{name:28s}: {mem / 1e9:6.1f} GB per GPU")
+
+# 4) Pipeline (GPipe): stage p개, micro-batch m개. forward와 backward가 각각 1칸이라 할 때 bubble 비율
+def gpipe(p, m):
+    T = 2 * (m + p - 1); grid = [['.'] * T for _ in range(p)]
+    for s in range(p):
+        for k in range(m):
+            grid[s][s + k] = 'F'                            # stage s는 micro-batch k의 forward를 s+k 시점에
+            grid[s][T - 1 - (s + (m - 1 - k))] = 'B'        # backward는 마지막 stage부터 역순
+    return grid, 1 - 2 * m * p / (p * T)
+grid, bubble = gpipe(4, 4)
+print("\nGPipe p=4, m=4 (F: forward, B: backward, .: idle)")
+for s, row in enumerate(grid): print(f"  stage {s}: {''.join(row)}")
+for p, m in [(4, 4), (4, 16), (8, 8), (8, 32)]:
+    print(f"  p={p}, m={m:2d}: bubble {gpipe(p, m)[1]:.1%} = (p-1)/(m+p-1) = {(p - 1) / (m + p - 1):.1%}")
+
+# 5) Tensor parallel (Megatron MLP): A는 column으로, B는 row로 나누면 all-reduce 한 번이면 된다
+gelu = lambda x: 0.5 * x * (1 + np.tanh(0.7978845608 * (x + 0.044715 * x ** 3)))
+dm, h, t = 16, 64, 2
+Xm = rng.normal(size=(5, dm)); A = rng.normal(size=(dm, h)); B = rng.normal(size=(h, dm))
+Y = gelu(Xm @ A) @ B
+partial = [gelu(Xm @ Ai) @ Bi for Ai, Bi in zip(np.split(A, t, axis=1), np.split(B, t, axis=0))]
+print(f"\ntensor parallel MLP (t={t}): sum of partial outputs == full: {np.allclose(sum(partial), Y)}")
+# 잘못된 분할: A를 row로 나누면 GPU마다 X A의 부분합만 갖게 되고, GeLU를 부분합에 먼저 적용하면 틀린다
+row_first = sum(gelu(Xi @ Ai) for Xi, Ai in zip(np.split(Xm, t, axis=1), np.split(A, t, axis=0))) @ B
+print(f"splitting A by rows instead (GeLU on partial sums) == full: {np.allclose(row_first, Y)}")
+
+# 6) 통신 시간: 7B FP16 gradient all-reduce, GPU 8개
+G = 7e9 * 2
+for name, bw in [("NVLink 100 GB/s", 100e9), ("Ethernet 100 Gbps (12.5 GB/s)", 12.5e9)]:
+    print(f"all-reduce 14 GB over {name:30s}: {2 * 7 / 8 * G / bw:.2f} s")
+```
+
+```text
+data parallel: mean of 4 shard gradients == full-batch gradient: True
+ring all-reduce correct on all workers: True; sent per worker 1800 = 2(N-1)/N * M = 1800
+baseline DP                 :  120.0 GB per GPU
+ZeRO-1 (optimizer states)   :   31.4 GB per GPU
+ZeRO-2 (+gradients)         :   16.6 GB per GPU
+ZeRO-3 / FSDP (+parameters) :    1.9 GB per GPU
+
+GPipe p=4, m=4 (F: forward, B: backward, .: idle)
+  stage 0: FFFF......BBBB
+  stage 1: .FFFF....BBBB.
+  stage 2: ..FFFF..BBBB..
+  stage 3: ...FFFFBBBB...
+  p=4, m= 4: bubble 42.9% = (p-1)/(m+p-1) = 42.9%
+  p=4, m=16: bubble 15.8% = (p-1)/(m+p-1) = 15.8%
+  p=8, m= 8: bubble 46.7% = (p-1)/(m+p-1) = 46.7%
+  p=8, m=32: bubble 17.9% = (p-1)/(m+p-1) = 17.9%
+
+tensor parallel MLP (t=2): sum of partial outputs == full: True
+splitting A by rows instead (GeLU on partial sums) == full: False
+all-reduce 14 GB over NVLink 100 GB/s               : 0.24 s
+all-reduce 14 GB over Ethernet 100 Gbps (12.5 GB/s) : 1.96 s
+```
+
+볼 포인트:
+- ring all-reduce를 직접 시뮬레이션하면 모든 worker가 정확한 합을 갖고, worker당 보낸 원소 수가 $2(N - 1)M / N$과 정확히 같다.
+- GPipe 표에서 대각선 모양의 빈칸(.)이 bubble이다. 앞 stage는 뒤 stage의 backward를, 뒤 stage는 앞 stage의 forward를 기다린다.
+- MLP를 column → row로 나누면 부분합을 더하기만 하면 되고, 반대로 나누면 결과가 틀린다(GeLU가 비선형이라서).
+
+## 흔한 오해
+
+<Aside type="caution" title="data parallel로 GPU를 늘리면 큰 모델도 학습할 수 있다?">
+data parallel은 모든 GPU가 모델, gradient, optimizer 상태를 전부 갖는다. GPU를 1000개로 늘려도 GPU당 메모리는 그대로라, 한 GPU에 안 들어가는 모델은 여전히 안 들어간다. 메모리를 나누려면 ZeRO/FSDP, pipeline, tensor parallel이 필요하다.
+</Aside>
+
+<Aside type="caution" title="all-reduce 통신량은 GPU 수에 비례해 늘어난다?">
+ring all-reduce에서 worker 하나가 보내는 양은 2(N-1)/N × M으로, N이 커져도 2M 아래다. 늘어나는 것은 step 수(지연)다. 그래서 큰 메시지에서는 GPU를 늘려도 통신 시간이 거의 같고, 작은 메시지가 많으면 지연이 쌓인다.
+</Aside>
+
+<Aside type="caution" title="ZeRO는 메모리를 줄이는 대신 통신이 크게 늘어난다?">
+ZeRO-1, 2는 all-reduce를 reduce-scatter와 all-gather로 나눠 하는 것이라 통신량이 data parallel과 같다. parameter까지 나누는 ZeRO-3/FSDP만 forward와 backward에서 weight를 다시 모으느라 1.5배가 된다.
+</Aside>
+
+<Aside type="caution" title="pipeline parallel은 stage를 많이 둘수록 빨라진다?">
+stage를 늘리면 GPU당 메모리는 줄지만 bubble (p-1)/(m+p-1)이 커진다. micro-batch를 같이 늘려야 하는데, 그러면 activation 메모리와 global batch 크기가 커진다. layer 수가 stage 수로 나눠떨어지고 stage 간 부하가 같아야 한다는 제약도 있다.
+</Aside>
+
+## Efficient ML 연결
+
+- **14번 레슨**: LoRA는 gradient와 optimizer 상태를 거의 없애 메모리를 줄였고, ZeRO는 그것을 GPU 사이에 나눠 줄인다. 둘은 같이 쓸 수 있다(FSDP + QLoRA).
+- **arch-foundations(멀티코어)**: [arch-foundations 17](/learning-website/arch-foundations/17-multicore-coherence/)의 Amdahl's law와 통신·동기화 오버헤드가 GPU 수천 개 규모에서 다시 나온다. 계산 대비 통신 비율이 확장성을 정한다.
+- **18번 레슨**: DistriFusion이 stale activation으로 통신을 계산 뒤에 숨긴 것과, DDP가 backward 중에 gradient all-reduce를 겹치는 것은 같은 생각이다.
+- **Part II (다음 강의)**: 3D parallelism 조합, sequence/context parallelism(긴 context 학습), gradient compression으로 통신량 줄이기, activation checkpointing이 이어진다.
+
+## 체크 퀴즈
+
+<Quiz
+  q="GPU 16개가 각자 2 GB의 gradient를 ring all-reduce한다. GPU 하나가 보내는 데이터 양은?"
+  options={['1.875 GB', '3.75 GB', '30 GB', '4 GB']}
+  answer={1}
+  explain="2 × (16 - 1) / 16 × 2 GB = 3.75 GB. 1.875 GB는 reduce-scatter 단계만 센 값이고 all-gather가 같은 양을 더 보낸다. 30 GB는 자기 gradient를 나머지 15개 GPU에 모두 보내는 naive 방식, 4 GB는 2M으로 근사한 값이다."
+/>
+
+<Quiz
+  q="10B 모델을 GPU 32개로 Adam mixed precision 학습한다(weight 2, gradient 2, optimizer 12 byte/param). ZeRO-2를 쓸 때 GPU당 모델 상태 메모리는? (activation 제외)"
+  options={['160 GB', '43.75 GB', '5 GB', '24.4 GB']}
+  answer={3}
+  explain="ZeRO-2는 gradient와 optimizer 상태를 나누고 weight는 복제한다: 2Ψ + 14Ψ/N = 20 + 140/32 = 24.4 GB. 160 GB는 나누지 않은 data parallel, 43.75 GB는 optimizer 상태만 나눈 ZeRO-1(4Ψ + 12Ψ/N), 5 GB는 weight까지 나눈 ZeRO-3(16Ψ/N)이다."
+/>
+
+<Quiz
+  q="GPipe 방식으로 stage 8개, micro-batch 24개를 쓰면 bubble 비율은 약?"
+  options={['22.6%', '29.2%', '33.3%', '25.8%']}
+  answer={0}
+  explain="(p - 1) / (m + p - 1) = 7 / 31 = 22.6%. 29.2%는 분모를 m만 쓴 7/24, 33.3%는 p/m = 8/24, 25.8%는 분자를 p로 쓴 8/31이다. 시간 축 전체 길이가 m + p - 1칸이라는 점이 핵심이다."
+/>
+
+<Quiz
+  q="Megatron은 MLP의 첫 행렬 A를 column으로, 둘째 행렬 B를 row로 나눈다. 이렇게 나누는 이유는?"
+  options={['row로 나누면 메모리가 더 많이 들기 때문', 'GPU마다 같은 양의 연산을 하게 하려면 이 방법밖에 없기 때문', 'A를 column으로 나누면 GPU마다 X A의 완전한 열 조각을 가져 GeLU를 통신 없이 적용할 수 있고, B를 row로 나누면 결과가 부분합이 되어 all-reduce 한 번으로 끝나기 때문', 'column 분할은 backward에서 gradient가 필요 없기 때문']}
+  answer={2}
+  explain="GeLU는 원소별 비선형 함수라 X A의 완전한 값에 적용해야 한다. column 분할이면 각 GPU가 완전한 열을 가지므로 바로 적용할 수 있다. 이어서 B를 row로 나누면 GPU마다 Y의 부분합을 내고, 더하는 all-reduce 한 번이면 된다. A를 row로 나누면 GeLU 전에 합치는 통신이 추가된다."
+/>
+
+## 서술형
+
+### 문제. 13B 모델을 GPU 8개로 학습하기
+
+13B 모델($\Psi = 1.3 \times 10^{10}$)을 80 GB GPU 8개(한 서버, NVLink 실효 300 GB/s)로 Adam mixed precision 학습한다. step마다 global batch는 $10^6$ token, GPU 실효 연산 300 TFLOPS.
+
+(a) data parallel만 쓰면 GPU당 모델 상태 메모리는? 들어가는가?
+
+(b) FSDP(ZeRO-3)를 쓰면 GPU당 모델 상태 메모리는? 남는 메모리는 무엇에 쓰이나?
+
+(c) step마다 GPU당 통신량을 비교하라. data parallel(FP16 gradient all-reduce)과 FSDP(FP16 weight all-gather 2번 + gradient reduce-scatter 1번)에서 각각 몇 GB이고 NVLink로 몇 초인가?
+
+(d) step마다 계산 시간($6 \Psi \times$ token 수를 GPU 8개가 나눔)은? 통신이 병목인가? 서버 사이(실효 25 GB/s)로 FSDP를 하면?
+
+<details>
+<summary>풀이 보기</summary>
+
+**(a)** $16 \Psi = 208$ GB > 80 GB. 들어가지 않는다.
+
+**(b)** $16 \Psi / 8 = 26$ GB. 남는 54 GB는 activation(batch와 sequence 길이에 비례), forward/backward 중 잠깐 모아 둔 layer weight, 통신 버퍼에 쓰인다. activation이 크면 checkpointing이 필요하다.
+
+**(c)**
+
+- data parallel: all-reduce, $2 \times \frac{7}{8} \times (2\Psi \text{ byte}) = 2 \times 0.875 \times 26 = 45.5$ GB → $45.5 / 300 = 0.15$ s
+- FSDP: all-gather 2번 + reduce-scatter 1번, 각각 $\frac{7}{8} \times 26 = 22.75$ GB → 68.25 GB → 0.23 s
+
+FSDP가 1.5배 많다.
+
+**(d)** 계산: $6 \times 1.3 \times 10^{10} \times 10^6 = 7.8 \times 10^{16}$ FLOPs. GPU 8개가 나누면 $7.8 \times 10^{16} / (8 \times 3 \times 10^{14}) = 32.5$ s.
+
+NVLink 통신 0.23초는 계산의 1% 미만이고, backward와 겹치면 거의 숨는다. 서버 사이 25 GB/s면 $68.25 / 25 = 2.73$ s로 계산의 8%다. 여전히 감당할 만하지만 GPU를 늘려 GPU당 계산이 줄면 통신 비율이 커진다(예: GPU 64개면 계산은 4.1초로 줄지만 통신은 거의 그대로). 그래서 서버 사이에서는 통신이 적은 방식을 쓰고, 통신 압축이 필요해진다.
+
+</details>
+
+## 더 읽을거리
+
+- [MIT 6.5940 Fall 2026 코스 페이지](https://hanlab.mit.edu/courses/2026-fall-65940)
+- [ZeRO: Memory Optimizations Toward Training Trillion Parameter Models (Rajbhandari et al., 2019)](https://arxiv.org/abs/1910.02054)
+- [Megatron-LM: Training Multi-Billion Parameter Language Models Using Model Parallelism (Shoeybi et al., 2019)](https://arxiv.org/abs/1909.08053)
+- [GPipe: Efficient Training of Giant Neural Networks using Pipeline Parallelism (Huang et al., 2018)](https://arxiv.org/abs/1811.06965)
+- [PipeDream: Generalized Pipeline Parallelism for DNN Training (Narayanan et al., 2019)](https://arxiv.org/abs/1806.03377)
+- [PyTorch FSDP: Experiences on Scaling Fully Sharded Data Parallel (Zhao et al., 2023)](https://arxiv.org/abs/2304.11277)
+- [Accurate, Large Minibatch SGD: Training ImageNet in 1 Hour (Goyal et al., 2017)](https://arxiv.org/abs/1706.02677)
